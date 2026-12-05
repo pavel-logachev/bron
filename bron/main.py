@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 from bron import __version__
 from bron.config import Settings, get_settings
+from bron.mcp.http import router as mcp_router
 from bron.services import Services
 from bron.web.routes import router
 
@@ -36,6 +37,7 @@ def create_app(settings: Settings | None = None, *, workers: bool = True) -> Fas
     app.state.services = services
     app.mount("/static", StaticFiles(directory=str(Path(__file__).parent / "web" / "static")), name="static")
     app.include_router(router)
+    app.include_router(mcp_router)
 
     @app.get("/health")
     def health() -> dict[str, str]:

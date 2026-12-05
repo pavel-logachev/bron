@@ -1,0 +1,184 @@
+from dataclasses import dataclass
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from bron.agents.payment_tools import payment_tools
+from bron.config import Settings
+from bron.core.booking import Booking, BookingStatus
+from bron.core.journal import AgentStep
+from bron.main import create_app
+from bron.seed import seed_yulia
+from tests.core.test_payments import FakeGateway
+
+URL = "/t/yulia/mcp"
+
+
+@dataclass
+class Mcp:
+    c: TestClient
+    gw: FakeGateway
+    app: FastAPI
+    n: int = 0
+
+    def rpc(self, method: str, params: dict | None = None, session: str | None = "s1") -> dict:
+        self.n += 1
+        headers = {"Mcp-Session-Id": session} if session else {}
+        r = self.c.post(
+            URL,
+            json={"jsonrpc": "2.0", "id": self.n, "method": method, "params": params or {}},
+            headers=headers,
+        )
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    def tool(self, tool_name: str, /, **args) -> dict:
+        return self.rpc("tools/call", {"name": tool_name, "arguments": args})["result"]
+
+
+@pytest.fixture
+def mcp(tmp_path) -> Mcp:
+    app = create_app(
+        Settings(database_path=str(tmp_path / "mcp.db"), yookassa_mcp_token="test-token"), workers=False
+    )
+    services = app.state.services
+    with services.factory() as s:
+        seed_yulia(s)
+        s.commit()
+    gw = FakeGateway()
+    services.mcp.handlers["get_payment_link"] = payment_tools(lambda _tid: gw)[0]["get_payment_link"]
+    return Mcp(TestClient(app), gw, app)
+
+
+def test_initialize_and_tools_list(mcp: Mcp) -> None:
+    r = mcp.c.post(
+        URL,
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+    )
+    assert r.status_code == 200
+    body = r.json()["result"]
+    assert body["protocolVersion"] == "2025-06-18"
+    assert body["serverInfo"]["title"] == "Бронь: Реснички от Юли"
+    assert r.headers["Mcp-Session-Id"]
+    assert mcp.c.post(URL, json={"jsonrpc": "2.0", "method": "notifications/initialized"}).status_code == 202
+    names = [t["name"] for t in mcp.rpc("tools/list")["result"]["tools"]]
+    assert names == [
+        "find_services",
+        "get_slots",
+        "hold_slot",
+        "get_payment_link",
+        "get_booking_status",
+        "cancel_booking",
+    ]
+
+
+def test_no_amount_anywhere_in_schemas(mcp: Mcp) -> None:
+    for t in mcp.rpc("tools/list")["result"]["tools"]:
+        props = t["inputSchema"]["properties"]
+        assert not {"amount", "price", "sum", "prepay"} & set(props), t["name"]
+        assert t["inputSchema"]["additionalProperties"] is False
+
+
+def test_external_assistant_books_and_gets_link(mcp: Mcp) -> None:
+    services = mcp.tool("find_services", query="2D")["structuredContent"]["services"]
+    two_d = next(x for x in services if x["name"] == "2D")
+    slots = mcp.tool("get_slots", service_id=two_d["service_id"], date_from="2026-12-20")[
+        "structuredContent"
+    ]["slots"]
+    assert slots, "окна на 20.12 должны быть"
+    held = mcp.tool(
+        "hold_slot",
+        service_id=two_d["service_id"],
+        start=slots[0]["start"],
+        name="Ассистент Анны",
+        phone="+7 916 000-11-22",
+    )
+    assert held["isError"] is False
+    data = held["structuredContent"]
+    assert data["status"] == "hold" and data["prepay"] == "1 050 ₽" and data["access_key"]
+    ref = {"booking_id": data["booking_id"], "access_key": data["access_key"]}
+    link = mcp.tool("get_payment_link", **ref)["structuredContent"]
+    assert link["payment_url"].startswith("https://yoomoney.ru/") and link["amount"] == "1 050 ₽"
+    assert mcp.gw.created[0]["amount_kop"] == 105_000
+    again = mcp.tool("get_payment_link", **ref)["structuredContent"]
+    assert again["payment_url"] == link["payment_url"] and len(mcp.gw.created) == 1
+    status = mcp.tool("get_booking_status", **ref)["structuredContent"]
+    assert status["booking"]["status"] == "hold"
+
+
+def test_access_key_required(mcp: Mcp) -> None:
+    held = mcp.tool("hold_slot", service_id=1, start="2026-12-20T12:00", name="Б", phone="89160001234")[
+        "structuredContent"
+    ]
+    wrong = mcp.tool("get_booking_status", booking_id=held["booking_id"], access_key="guess")
+    assert wrong["isError"] and "access_key" in wrong["structuredContent"]["error"]
+    stolen = mcp.tool("cancel_booking", booking_id=held["booking_id"], access_key="")
+    assert stolen["isError"]
+    with mcp.app.state.services.factory() as s:
+        assert s.get(Booking, held["booking_id"]).status is BookingStatus.HOLD
+
+
+def test_extra_arguments_do_not_change_amount(mcp: Mcp) -> None:
+    held = mcp.tool(
+        "hold_slot",
+        service_id=1,
+        start="2026-12-20T12:00",
+        name="Хитрый",
+        phone="89160009999",
+        amount=1,
+        price_kop=100,
+    )["structuredContent"]
+    with mcp.app.state.services.factory() as s:
+        b = s.get(Booking, held["booking_id"])
+        assert b.prepay_kop == 90_000 and b.price_kop == 300_000
+
+
+def test_one_unpaid_hold_per_contact(mcp: Mcp) -> None:
+    first = mcp.tool("hold_slot", service_id=1, start="2026-12-20T12:00", name="Бот", phone="89160007777")
+    assert not first["isError"]
+    second = mcp.tool("hold_slot", service_id=1, start="2026-12-20T15:00", name="Бот", phone="89160007777")
+    assert second["isError"] and second["structuredContent"]["code"] == "hold_limit"
+
+
+def test_cancel_unpaid_frees_slot(mcp: Mcp) -> None:
+    held = mcp.tool("hold_slot", service_id=1, start="2026-12-20T12:00", name="В", phone="89160005555")[
+        "structuredContent"
+    ]
+    ref = {"booking_id": held["booking_id"], "access_key": held["access_key"]}
+    assert mcp.tool("cancel_booking", **ref)["structuredContent"]["status"] == "cancelled"
+    other = mcp.tool("hold_slot", service_id=1, start="2026-12-20T12:00", name="Г", phone="89160006666")
+    assert not other["isError"]
+
+
+def test_taken_slot_returns_alternatives(mcp: Mcp) -> None:
+    mcp.tool("hold_slot", service_id=1, start="2026-12-20T12:00", name="А", phone="89160001111")
+    taken = mcp.tool("hold_slot", service_id=1, start="2026-12-20T12:00", name="Б", phone="89160002222")
+    assert taken["isError"] and taken["structuredContent"]["code"] == "slot_taken"
+    assert taken["structuredContent"]["alternatives"]
+
+
+def test_protocol_errors(mcp: Mcp) -> None:
+    assert mcp.rpc("tools/call", {"name": "drop_tables", "arguments": {}})["error"]["code"] == -32602
+    assert mcp.rpc("resources/list")["error"]["code"] == -32601
+    assert (
+        mcp.c.post("/t/nope/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).json()["error"][
+            "code"
+        ]
+        == -32001
+    )
+    assert mcp.c.get(URL).status_code == 405
+    assert mcp.c.post(URL, content=b"{oops", headers={"content-type": "application/json"}).status_code == 400
+
+
+def test_calls_are_journaled_without_secrets(mcp: Mcp) -> None:
+    held = mcp.tool("hold_slot", service_id=1, start="2026-12-20T12:00", name="Д", phone="89160003333")[
+        "structuredContent"
+    ]
+    mcp.tool("get_booking_status", booking_id=held["booking_id"], access_key=held["access_key"])
+    with mcp.app.state.services.factory() as s:
+        steps = s.scalars(select(AgentStep).where(AgentStep.kind == "mcp")).all()
+        assert [x.name for x in steps] == ["hold_slot", "get_booking_status"]
+        dump = str([x.detail for x in steps])
+        assert held["access_key"] not in dump and "89160003333" not in dump
