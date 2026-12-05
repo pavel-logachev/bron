@@ -75,6 +75,9 @@ class FakeGateway:
         )
         return Page(items=tuple(self.payments.values()))
 
+    async def list_refunds(self, *, payment_id=None, cursor=None, **filters):
+        return Page(items=())
+
     def pay(self, id: str, method_id: str | None = None, saved: bool | None = None) -> None:
         self.payments[id] = replace(
             self.payments[id], status="succeeded", payment_method_id=method_id, payment_method_saved=saved
