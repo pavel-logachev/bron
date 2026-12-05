@@ -115,6 +115,35 @@ def test_unpaid_booking_has_one_checkout_after_move_and_no_checkout_after_cancel
     assert state["booking"] == cancelled["booking"] and state["history"] == cancelled["history"]
 
 
+def test_paid_link_is_not_called_stale(client, monkeypatch) -> None:
+    from bron.agents.payment_tools import payment_tools
+    from tests.agents.test_client_agent import NOW
+    from tests.core.test_payments import FakeGateway
+
+    c, _ = client
+    gw = FakeGateway()
+    tools, schemas = payment_tools(lambda _tid: gw)
+    llm = ScriptedLLM(
+        [
+            [
+                ("set_contact", {"phone": "89100001122"}),
+                ("hold_slot", {"service_id": 3, "start": "2026-12-06T14:00"}),
+            ],
+            [("get_payment_link", {})],
+            "Ссылка",
+        ]
+    )
+    monkeypatch.setattr(routes, "utcnow", lambda: NOW)
+    monkeypatch.setattr(routes, "agent_of", lambda _services: ClientAgent(llm, None, tools, schemas))
+    session = "p" * 16
+    c.post("/api/t/yulia/chat", json={"session": session, "text": "2D на 14:00, 89100001122"})
+    gw.pay("pay-0001")
+    llm.script = [[("check_payment", {})], "Оплата получена"]
+    paid = c.post("/api/t/yulia/chat", json={"session": session, "text": "я оплатила"}).json()
+    assert paid["booking"]["status"] == "paid"
+    assert all("Старая ссылка" not in m["text"] and "checkout" not in m["text"] for m in paid["history"])
+
+
 def test_save_card_checkbox_reissues_link_with_card_saving(client, monkeypatch) -> None:
     from bron.agents.payment_tools import payment_tools
     from tests.agents.test_client_agent import NOW
