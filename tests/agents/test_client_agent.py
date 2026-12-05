@@ -435,3 +435,27 @@ async def test_s2_agent_reports_busy_until_and_joins_waitlist(factory, setup) ->
     assert queued["ok"] and queued["status"] == "waiting"
     with factory() as s:
         assert s.scalars(select(WaitlistEntry)).one().conversation_id == other_conv
+
+
+def test_hold_message_says_when_prepay_is_the_full_price() -> None:
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from bron.agents.tools import booking_info
+
+    def booking(price: int, prepay: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=1,
+            service=SimpleNamespace(name="Уголки"),
+            service_id=1,
+            start_at=datetime(2026, 12, 6, 11, 0),
+            status=BookingStatus.HOLD,
+            price_kop=price,
+            prepay_kop=prepay,
+            hold_expires_at=datetime(2026, 12, 5, 9, 15),
+        )
+
+    full = booking_info(booking(250000, 250000), "Europe/Moscow")["hold_message"]
+    assert "после оплаты 2 500 ₽ – это полная стоимость, на месте платить не нужно" in full
+    part = booking_info(booking(300000, 90000), "Europe/Moscow")["hold_message"]
+    assert part.endswith("Запись подтвердится после предоплаты 900 ₽.")
