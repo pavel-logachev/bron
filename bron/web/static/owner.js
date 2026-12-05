@@ -1,0 +1,189 @@
+(() => {
+  const {slug} = window.OWNER;
+  const params = new URLSearchParams(location.search);
+  const storeKey = `bron:owner:${slug}`;
+  const key = params.get("key") || sessionStorage.getItem(storeKey) || "";
+  sessionStorage.setItem(storeKey, key);
+  if (params.get("key")) history.replaceState(null, "", location.pathname);
+  const $ = (id) => document.getElementById(id);
+  const api = (path, opts = {}) => fetch(`/api/owner/${slug}${path}`, {
+    ...opts,
+    headers: {"X-Owner-Key": key, "Content-Type": "application/json", ...(opts.headers || {})},
+  }).then(async (r) => {
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(typeof data.detail === "string" ? data.detail : `Ошибка ${r.status}`);
+    return data;
+  });
+  const el = (tag, cls, text) => {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  };
+  const nb = (s) => String(s).replace(/(\d) (?=[\d₽])/g, "$1\u00a0");
+  function toast(text) {
+    const t = el("div", "toast", text);
+    t.setAttribute("role", "status");
+    document.body.appendChild(t);
+    setTimeout(() => t.remove(), 3500);
+  }
+  const YK = {pending: "ожидает оплаты", succeeded: "проведен", canceled: "отменен", waiting_for_capture: "ждет подтверждения"};
+  const BADGE = {paid: "paid", done: "paid", hold: "", cancel_requested: "bad"};
+
+  function renderTasks(tasks) {
+    const box = $("tasks");
+    box.innerHTML = "";
+    $("tasks-count").textContent = tasks.length || "";
+    if (!tasks.length) { box.append(el("p", "empty", "Все спокойно. Исключения появятся здесь.")); return; }
+    for (const t of tasks) {
+      const card = el("div", "task");
+      card.append(el("div", "task-title", t.title));
+      card.append(el("div", "", nb(t.text)));
+      const meta = el("div", "task-meta");
+      if (t.booking) {
+        meta.append(el("span", "", `${t.booking.client}, ${t.booking.phone}`));
+        meta.append(el("span", "", `${t.booking.service}, ${t.booking.label}`));
+      }
+      meta.append(el("span", "", `Задача от ${t.created}`));
+      card.append(meta);
+      const actions = el("div", "task-actions");
+      if (t.refundable_rub > 0) {
+        const amount = el("input", "input");
+        amount.type = "number"; amount.min = 1; amount.max = t.refundable_rub; amount.value = t.refundable_rub;
+        amount.inputMode = "numeric";
+        const lbl = el("label", "amount", "Сумма возврата");
+        const unit = el("span", "unit");
+        unit.append(amount);
+        lbl.append(unit);
+        const btn = el("button", "btn", `Вернуть ${nb(t.refundable)}`);
+        btn.type = "button";
+        amount.addEventListener("input", () => { btn.textContent = `Вернуть ${nb(Number(amount.value).toLocaleString("ru-RU"))}\u00a0₽`; });
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          try {
+            const r = await api(`/tasks/${t.id}/refund`, {method: "POST", body: JSON.stringify({amount_rub: Number(amount.value)})});
+            toast(r.status === "succeeded" ? `Возврат ${nb(r.amount)} проведен в ЮKassa, клиент получит чек` : `Возврат ${nb(r.amount)} отправлен в ЮKassa, статус: ${r.status}`);
+            load();
+          } catch (e) { toast(e.message); btn.disabled = false; }
+        });
+        actions.append(lbl, btn);
+      }
+      const dismiss = el("button", "btn ghost", t.refundable_rub > 0 ? "Закрыть без возврата" : "Готово");
+      dismiss.type = "button";
+      dismiss.addEventListener("click", async () => {
+        dismiss.disabled = true;
+        try { await api(`/tasks/${t.id}/dismiss`, {method: "POST"}); load(); } catch (e) { toast(e.message); dismiss.disabled = false; }
+      });
+      actions.append(dismiss);
+      card.append(actions);
+      box.append(card);
+    }
+  }
+
+  function renderBookings(list) {
+    const box = $("bookings");
+    box.innerHTML = "";
+    if (!list.length) { box.append(el("p", "empty", "Записей на ближайшие две недели пока нет.")); return; }
+    let day = "";
+    for (const b of list) {
+      const d = b.label.split(",").slice(0, 2).join(",");
+      if (d !== day) { day = d; box.append(el("div", "day", d)); }
+      const row = el("div", "bk");
+      row.append(el("div", "time", b.start.slice(11)));
+      row.append(el("div", "who", b.client));
+      row.append(el("div", "phone", b.phone));
+      const what = [b.service, `предоплата\u00a0${b.prepay}`];
+      if (b.channel === "agent") what.push("через ИИ-помощника");
+      row.append(el("div", "what", nb(what.join(", "))));
+      row.append(el("span", `badge ${BADGE[b.status] || "off"}`, b.status_ru));
+      box.append(row);
+    }
+  }
+
+  function renderSteps(steps) {
+    const box = $("steps");
+    box.innerHTML = "";
+    if (!steps.length) { box.append(el("li", "empty", "Пока тихо.")); return; }
+    for (const s of steps) {
+      const li = el("li", s.who.includes("MCP") ? "mcp" : "");
+      li.append(el("span", "t", s.time));
+      const what = el("span", "", s.what);
+      if (!s.ok) what.append(" ", el("span", "badge bad", "ошибка"));
+      li.append(what);
+      const sub = el("span", "sub");
+      sub.append(el("span", "src", s.who), " · ", el("code", "", s.tool));
+      li.append(sub);
+      box.append(li);
+    }
+  }
+
+  async function load() {
+    try {
+      const st = await api("/state");
+      $("s-upcoming").textContent = st.stats.upcoming;
+      const n = st.stats.upcoming % 100, n1 = n % 10;
+      const word = n > 10 && n < 20 ? "записей" : n1 === 1 ? "запись" : n1 >= 2 && n1 <= 4 ? "записи" : "записей";
+      $("s-upcoming-lbl").textContent = `${word} на 2 недели`;
+      $("s-paid").textContent = st.stats.paid;
+      $("s-hold").textContent = st.stats.hold;
+      $("s-sum").textContent = nb(st.stats.prepaid_sum);
+      if (!$("rec-day").value) $("rec-day").value = st.today;
+      renderTasks(st.tasks);
+      renderBookings(st.bookings);
+      renderSteps(st.steps);
+    } catch (e) {
+      if (e.message === "Нет доступа к кабинету") {
+        document.querySelectorAll(".panel, .stats").forEach((x) => { x.hidden = true; });
+        const p = el("p", "panel", "Откройте кабинет по ссылке с ключом, которую выдал мастер подключения.");
+        document.querySelector(".page").append(p);
+        clearInterval(timer);
+        return;
+      }
+      toast(e.message);
+    }
+  }
+
+  async function reconcile() {
+    const box = $("rec");
+    const btn = $("rec-run");
+    btn.disabled = true;
+    box.innerHTML = "";
+    box.append(el("p", "muted", "Запрашиваем операции в ЮKassa…"));
+    try {
+      const r = await api(`/reconcile?day=${$("rec-day").value}`);
+      box.innerHTML = "";
+      const sum = el("div", "rec-sum");
+      for (const [k, v] of [["Получено", r.received], ["Возвращено", r.refunded], ["Итого", r.net]]) {
+        const s = el("span", "", `${k}: `); s.append(el("b", "", nb(v))); sum.append(s);
+      }
+      const iss = el("span", r.issues ? "flag" : "muted", r.issues ? "Расхождений: " : "Расхождений нет");
+      if (r.issues) iss.append(el("b", "", String(r.issues)));
+      sum.append(iss);
+      box.append(sum);
+      if (r.rows.length) {
+        const wrap = el("div", "rec-wrap");
+        const table = el("table", "rec-table");
+        const head = el("tr");
+        for (const h of ["Время", "Операция", "Запись", "Статус ЮKassa", "Сумма", "Расхождение"]) head.append(el("th", h === "Сумма" ? "num" : "", h));
+        table.append(head);
+        for (const row of r.rows) {
+          const tr = el("tr", row.flags.length ? "issue" : "");
+          tr.append(el("td", "", row.time), el("td", "", row.kind), el("td", "", row.booking_id ? `№${row.booking_id}` : "–"),
+            el("td", "", YK[row.status] || row.status), el("td", "num", nb(row.amount)));
+          const f = el("td", "flag", row.flags.join(", "));
+          tr.append(f);
+          table.append(tr);
+        }
+        wrap.append(table);
+        box.append(wrap);
+      }
+    } catch (e) {
+      box.innerHTML = "";
+      box.append(el("p", "flag", e.message));
+    } finally { btn.disabled = false; }
+  }
+
+  $("rec-run").addEventListener("click", reconcile);
+  const timer = setInterval(load, 10000);
+  load();
+})();

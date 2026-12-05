@@ -29,6 +29,7 @@ from bron.core.booking import (
 from bron.core.journal import Conversation, OwnerTask, OwnerTaskKind
 from bron.core.models import Client, Service, Tenant
 from bron.core.pricing import prepay_amount
+from bron.core.refunds import request_cancel
 from bron.core.timeutil import from_db, to_db
 from bron.core.waitlist import join_waitlist as enqueue
 
@@ -87,6 +88,9 @@ class ToolContext:
     extra: dict[str, Callable[[ToolContext, dict[str, Any]], Awaitable[dict[str, Any]]]] = field(
         default_factory=dict
     )
+    user_text: str = ""
+    initial_booking_id: int | None = None
+    card_attempted: bool = False
 
 
 def _tenant(s: Session, ctx: ToolContext) -> Tenant:
@@ -267,6 +271,16 @@ def booking_info(b: Booking, tz: str) -> dict[str, Any]:
     return info
 
 
+def _dialog_booking_info(s: Session, b: Booking, t: Tenant, ctx: ToolContext) -> dict[str, Any]:
+    from bron.core.payments import balance_due, can_use_saved_card
+
+    info = booking_info(b, t.timezone)
+    info["pay_on_site"] = rub(balance_due(s, b))
+    if ctx.channel in (Channel.CHAT, Channel.TELEGRAM):
+        info["can_pay_with_saved_card"] = can_use_saved_card(s, b, ctx.conversation_id)
+    return info
+
+
 def _booking_error(e: BookingError, tz: str) -> dict[str, Any]:
     return {
         "error": e.message,
@@ -306,7 +320,7 @@ async def hold(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
                     and current.interval.start == start
                     and (current.hold_expires_at and current.hold_expires_at > to_db(now))
                 ):
-                    return {"ok": True, **booking_info(current, t.timezone)}
+                    return {"ok": True, **_dialog_booking_info(s, current, t, ctx)}
                 cancel_hold(s, current, now)
             b = hold_slot(s, tenant=t, service=svc, client=client, start=start, channel=ctx.channel, now=now)
         except BookingError as e:
@@ -314,7 +328,7 @@ async def hold(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         conv = _conv(s, ctx)
         conv.booking_id = b.id
         s.commit()
-        return {"ok": True, **booking_info(b, t.timezone)}
+        return {"ok": True, **_dialog_booking_info(s, b, t, ctx)}
 
 
 async def join_waitlist(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
@@ -379,7 +393,7 @@ async def booking_status(ctx: ToolContext, args: dict[str, Any]) -> dict[str, An
         b = _current_booking(s, conv)
         if b is None:
             return {"booking": None}
-        return {"booking": booking_info(b, t.timezone)}
+        return {"booking": _dialog_booking_info(s, b, t, ctx)}
 
 
 async def cancel(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
@@ -390,19 +404,9 @@ async def cancel(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         if b is None:
             return {"error": "Активной брони нет"}
         try:
-            cancel_hold(s, b, ctx.now())
+            request_cancel(s, b, ctx.now())
         except BookingError as e:
             return {"error": e.message}
-        if b.status is BookingStatus.CANCEL_REQUESTED:
-            s.add(
-                OwnerTask(
-                    tenant_id=t.id,
-                    kind=OwnerTaskKind.REFUND_REQUEST,
-                    booking_id=b.id,
-                    text=f"Клиент просит отменить оплаченную запись {local_label(from_db(b.start_at), t.timezone)}",
-                    created_at=to_db(ctx.now()),
-                )
-            )
         s.commit()
         return {
             "ok": True,
