@@ -130,6 +130,19 @@ async def test_refund_limit_includes_partial_and_can_return_remaining(s, studio)
     assert len(gw.refund_calls) == 2
 
 
+async def test_refund_made_in_yookassa_cabinet_reduces_remaining(s, studio):
+    from bron.core.refunds import RefundStatus, refund_payment
+
+    gw = RefundGateway()
+    booking, payment = await paid_booking(s, studio, gw)
+    outside = Refund("outside-1", "succeeded", 10_000, payment.yk_payment_id, "Возврат из кабинета")
+    gw.refunds[outside.id] = outside
+    rest = await refund_payment(s, gw, payment, None, NOW, "Отмена")
+    assert rest.amount_kop == 95_000 and rest.status is RefundStatus.SUCCEEDED
+    assert gw.refund_calls[0]["amount_kop"] == 95_000
+    assert booking.status is BookingStatus.REFUNDED
+
+
 @pytest.mark.parametrize("service", ["2D", "Уголки"])
 async def test_refund_receipt_keeps_original_fiscal_details(s, studio, service):
     from bron.core.refunds import refund_payment
