@@ -22,7 +22,7 @@ class ScriptedLLM:
         self.seen = []
 
     async def chat(self, messages, tools=None, **kw):
-        self.seen.append(messages)
+        self.seen.append(list(messages))
         item = self.script.pop(0)
         if isinstance(item, Exception):
             raise item
@@ -175,3 +175,75 @@ async def test_payment_link_tool_and_paid_check(factory, setup) -> None:
     await agent.reply(ctx, "а сейчас?")
     with factory() as s:
         assert s.scalars(select(Booking)).one().status is BookingStatus.PAID
+
+
+async def test_s8_reschedule_paid_booking_with_scripted_model(factory, setup) -> None:
+    import json
+
+    from bron.agents.payment_tools import payment_tools
+    from bron.core.payments import PaymentRecord
+    from tests.core.test_payments import FakeGateway, at
+
+    ctx, two_d = setup
+    gw = FakeGateway()
+    tools, schemas = payment_tools(lambda _tid: gw)
+    llm = ScriptedLLM(
+        [
+            [("set_contact", {"phone": "89100001122"})],
+            [("hold_slot", {"service_id": two_d, "start": "2026-12-06T14:00"})],
+            [("get_payment_link", {})],
+            "Ссылка на предоплату",
+        ]
+    )
+    agent = ClientAgent(llm, None, tools, schemas)
+    first = await agent.reply(ctx, "Запишите меня на 2D на 14:00, телефон 89100001122")
+    gw.pay("pay-0001")
+    llm.script = [[("check_payment", {})], "Оплата получена"]
+    await agent.reply(ctx, "Я оплатила")
+    llm.script = [
+        [("get_slots", {"service_id": two_d, "date_from": "2026-12-06", "for_reschedule": True})],
+        [("reschedule_booking", {"start": "2026-12-06T14:30"})],
+        "Перенесла на 14:30. Предоплата зачтена.",
+    ]
+    result = await agent.reply(ctx, "Перенесите на 14:30, предоплату зачтите")
+    tool_result = json.loads(llm.seen[-1][-1]["content"])
+    assert result.booking_id == first.booking_id and tool_result["ok"] is True
+    assert tool_result["status"] == "paid" and "зачтена" in tool_result["note"]
+    windows = json.loads(llm.seen[-2][-1]["content"])["slots"]
+    assert any(slot["start"] == "2026-12-06T14:30" for slot in windows)
+    with factory() as s:
+        b = s.scalars(select(Booking)).one()
+        assert b.interval.start == at(14, 30) and b.status is BookingStatus.PAID
+        assert s.scalars(select(PaymentRecord)).one().yk_payment_id == "pay-0001"
+    assert len(gw.created) == 1
+
+
+async def test_s2_agent_reports_busy_until_and_joins_waitlist(factory, setup) -> None:
+    import json
+
+    from bron.core.waitlist import WaitlistEntry
+
+    ctx, two_d = setup
+    other_conv = open_conversation(factory, ctx.tenant_id, Channel.CHAT, "web-2", NOW)
+    other_ctx = ToolContext(factory, ctx.tenant_id, other_conv, Channel.CHAT, lambda: NOW)
+    hold = {"service_id": two_d, "start": "2026-12-06T14:00"}
+    llm = ScriptedLLM(
+        [
+            [("set_contact", {"phone": "89100001122"}), ("hold_slot", hold)],
+            "Окно держу",
+            [("set_contact", {"phone": "89100001123"}), ("hold_slot", hold)],
+            "Окно занято, есть очередь",
+            [("join_waitlist", {"service_id": two_d, "date": "2026-12-06", "time_from": "13:00"})],
+            "Добавила в очередь",
+        ]
+    )
+    agent = ClientAgent(llm, None)
+    await agent.reply(ctx, "Держите 14:00")
+    await agent.reply(other_ctx, "Хочу тоже 14:00")
+    busy = json.loads(llm.seen[-1][-1]["content"])
+    assert busy["until"] == "12:15" and 2 <= len(busy["alternatives"]) <= 3
+    await agent.reply(other_ctx, "Да, встану в очередь после 13:00")
+    queued = json.loads(llm.seen[-1][-1]["content"])
+    assert queued["ok"] and queued["status"] == "waiting"
+    with factory() as s:
+        assert s.scalars(select(WaitlistEntry)).one().conversation_id == other_conv
