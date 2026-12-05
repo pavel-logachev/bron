@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>{{ t.name }} – кабинет</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/owner.css">
+</head>
+<body>
+  <div class="page own">
+    <header class="top">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">{{ t.name[:1] }}</div>
+        <div>
+          <h1>{{ t.name }}</h1>
+          <p class="muted">Кабинет владельца</p>
+        </div>
+      </div>
+      <a class="price-toggle" href="{{ page_url }}" target="_blank" rel="noopener">Страница записи</a>
+    </header>
+
+    <section class="stats" aria-label="Сводка">
+      <div class="stat"><span class="num" id="s-upcoming">–</span><span class="lbl" id="s-upcoming-lbl">записи на 2 недели</span></div>
+      <div class="stat"><span class="num" id="s-paid">–</span><span class="lbl">оплачены</span></div>
+      <div class="stat"><span class="num" id="s-hold">–</span><span class="lbl">ждут оплаты</span></div>
+      <div class="stat"><span class="num" id="s-sum">–</span><span class="lbl">предоплат получено</span></div>
+    </section>
+
+    <section class="panel" id="tasks-panel" aria-labelledby="tasks-h">
+      <h2 id="tasks-h">Нужно ваше решение <span class="count" id="tasks-count"></span></h2>
+      <div id="tasks"></div>
+    </section>
+
+    <div class="cols">
+      <section class="panel" aria-labelledby="book-h">
+        <h2 id="book-h">Записи</h2>
+        <div id="bookings" class="list"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="log-h">
+        <h2 id="log-h">Что делал ИИ</h2>
+        <p class="muted small">Действия ИИ-администратора и сторонних ИИ-помощников покупателей. Возвраты проходят только после вашего нажатия.</p>
+        <ol id="steps" class="steps-log"></ol>
+      </section>
+    </div>
+
+    <section class="panel" aria-labelledby="rec-h">
+      <div class="panel-head">
+        <h2 id="rec-h">Сверка с ЮKassa</h2>
+        <div class="rec-controls">
+          <label class="sr" for="rec-day">День</label>
+          <input id="rec-day" class="input" type="date">
+          <button class="btn small" id="rec-run" type="button">Сверить</button>
+        </div>
+      </div>
+      <p class="muted small">Оплаты и возвраты из MCP ЮKassa (<code>get_payments</code>, <code>get_refunds</code>) рядом с записями. Расхождения подсвечены.</p>
+      <div id="rec"></div>
+    </section>
+
+    <section class="panel connect" aria-labelledby="con-h">
+      <h2 id="con-h">Подключения</h2>
+      <dl>
+        <dt>Страница записи</dt><dd><a href="{{ page_url }}" target="_blank" rel="noopener">{{ page_url }}</a></dd>
+        <dt>MCP для ИИ-помощников</dt><dd><code>{{ mcp_url }}</code></dd>
+      </dl>
+    </section>
+  </div>
+  <script>window.OWNER = {slug: {{ t.slug|tojson }}};</script>
+  <script src="/static/owner.js"></script>
+</body>
+</html>
