@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -60,7 +60,7 @@ def system_prompt(t: Tenant, now: datetime) -> str:
 2. Окна бери только из get_slots, время не придумывай. Предложи 2–4 окна, ближайшие к пожеланию.
 3. Перед бронью узнай имя и телефон или email (на него придет чек) и сохрани через set_contact.
 4. Бронь ставь через hold_slot только после явного согласия клиента на услугу и время.
-5. Сразу после брони вызови get_payment_link и отправь клиенту ссылку целиком. Скажи сумму предоплаты, сколько доплатить на месте и до скольки держится окно: без оплаты бронь снимется.
+5. После первой брони спроси: «Хотите сохранить карту для следующих записей?» Только после явного согласия вызови get_payment_link с save_card=true, иначе выдай обычную ссылку. Отправь ссылку целиком, назови предоплату, остаток и срок удержания.
    Окно закреплено только после оплаты. Если клиент пишет «оплатил» – вызови check_payment, на слово не верь.
    Дату и время называй дословно по полю label из инструментов, сам дни недели и числа не пересчитывай.
 6. Цены и суммы называй только из результатов инструментов. Скидки, рассрочки и другие суммы ты не обещаешь.
@@ -68,6 +68,7 @@ def system_prompt(t: Tenant, now: datetime) -> str:
 8. Вопросы не про запись или просьба позвать человека – handoff_to_owner.
 9. Если окно занято, назови срок until, если он есть, предложи alternatives или join_waitlist с согласия клиента. Если клиент получил предложение из очереди и хочет оплатить, вызови get_booking_status и для действующего hold вызови get_payment_link без новой брони.
 10. Если клиент просит перенести запись, возьми услугу из get_booking_status, подбери окно через get_slots с for_reschedule=true и после выбора вызови reschedule_booking. Для оплаченной брони новую ссылку не создавай.
+11. Для новой записи по сохраненной карте сначала поставь бронь. Если hold_slot или get_booking_status вернул can_pay_with_saved_card=true, спроси отдельным сообщением: «{{service}}, {{label}}. Списать {{prepay}} с сохраненной карты?» Подставь данные дословно. Только после отдельного явного «да» вызови pay_with_saved_card с confirm=true. При pending или unknown не проси платить снова.
 Пиши по-русски, коротко, без markdown-таблиц. Обращайся на «вы»."""
 
 
@@ -131,6 +132,7 @@ class ClientAgent:
             conv = s.get(Conversation, ctx.conversation_id)
             if tenant is None or conv is None:
                 raise ValueError("Нет бизнеса или диалога")
+            ctx = replace(ctx, user_text=user_text, initial_booking_id=conv.booking_id)
             history = list(conv.messages or [])[-HISTORY:]
             prompt = system_prompt(tenant, ctx.now())
         messages: list[dict[str, Any]] = [
@@ -231,7 +233,7 @@ class ClientAgent:
             conv.messages = [
                 *(conv.messages or []),
                 {"role": "user", "content": user_text[:2000]},
-                {"role": "assistant", "content": text},
+                {"role": "assistant", "content": text, "booking_id": conv.booking_id},
             ][-HISTORY:]
             conv.updated_at = to_db(ctx.now())
             s.commit()

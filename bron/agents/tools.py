@@ -88,6 +88,9 @@ class ToolContext:
     extra: dict[str, Callable[[ToolContext, dict[str, Any]], Awaitable[dict[str, Any]]]] = field(
         default_factory=dict
     )
+    user_text: str = ""
+    initial_booking_id: int | None = None
+    card_attempted: bool = False
 
 
 def _tenant(s: Session, ctx: ToolContext) -> Tenant:
@@ -268,6 +271,15 @@ def booking_info(b: Booking, tz: str) -> dict[str, Any]:
     return info
 
 
+def _dialog_booking_info(s: Session, b: Booking, t: Tenant, ctx: ToolContext) -> dict[str, Any]:
+    from bron.core.payments import can_use_saved_card
+
+    info = booking_info(b, t.timezone)
+    if ctx.channel in (Channel.CHAT, Channel.TELEGRAM):
+        info["can_pay_with_saved_card"] = can_use_saved_card(s, b, ctx.conversation_id)
+    return info
+
+
 def _booking_error(e: BookingError, tz: str) -> dict[str, Any]:
     return {
         "error": e.message,
@@ -307,7 +319,7 @@ async def hold(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
                     and current.interval.start == start
                     and (current.hold_expires_at and current.hold_expires_at > to_db(now))
                 ):
-                    return {"ok": True, **booking_info(current, t.timezone)}
+                    return {"ok": True, **_dialog_booking_info(s, current, t, ctx)}
                 cancel_hold(s, current, now)
             b = hold_slot(s, tenant=t, service=svc, client=client, start=start, channel=ctx.channel, now=now)
         except BookingError as e:
@@ -315,7 +327,7 @@ async def hold(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         conv = _conv(s, ctx)
         conv.booking_id = b.id
         s.commit()
-        return {"ok": True, **booking_info(b, t.timezone)}
+        return {"ok": True, **_dialog_booking_info(s, b, t, ctx)}
 
 
 async def join_waitlist(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
@@ -380,7 +392,7 @@ async def booking_status(ctx: ToolContext, args: dict[str, Any]) -> dict[str, An
         b = _current_booking(s, conv)
         if b is None:
             return {"booking": None}
-        return {"booking": booking_info(b, t.timezone)}
+        return {"booking": _dialog_booking_info(s, b, t, ctx)}
 
 
 async def cancel(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:

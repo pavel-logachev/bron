@@ -137,6 +137,10 @@ def _nested(data: dict[str, Any], key: str, field: str) -> str | None:
 def payment_data(raw: Any) -> Payment:
     """Читает платеж из результата инструмента."""
     data = object_data(raw)
+    method = data.get("payment_method")
+    saved = method.get("saved") if isinstance(method, dict) else data.get("payment_method.saved")
+    if isinstance(saved, str):
+        saved = {"true": True, "false": False}.get(saved.lower())
     return Payment(
         id=_required(data, "id"),
         status=_required(data, "status"),
@@ -146,6 +150,7 @@ def payment_data(raw: Any) -> Payment:
         or _nested(data, "confirmation", "confirmation_url"),
         payment_method_id=_optional(data, "payment_method_id") or _nested(data, "payment_method", "id"),
         created_at=_date(data, "created_at"),
+        payment_method_saved=saved if isinstance(saved, bool) else None,
     )
 
 

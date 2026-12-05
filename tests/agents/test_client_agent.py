@@ -177,6 +177,87 @@ async def test_payment_link_tool_and_paid_check(factory, setup) -> None:
         assert s.scalars(select(Booking)).one().status is BookingStatus.PAID
 
 
+@pytest.mark.parametrize(
+    ("answer", "confirm", "quote", "allow"),
+    [
+        (
+            "Да, списывайте!",
+            True,
+            "2D, воскресенье, 6 декабря, 17:00. Списать 1 050 ₽ с сохраненной карты?",
+            True,
+        ),
+        (
+            "Да, но не списывайте",
+            True,
+            "2D, воскресенье, 6 декабря, 17:00. Списать 1 050 ₽ с сохраненной карты?",
+            False,
+        ),
+        ("Да", True, "2D, воскресенье, 6 декабря, 17:00. Списать 3 500 ₽ с сохраненной карты?", False),
+        ("Да", True, "2D, воскресенье, 6 декабря, 14:00. Списать 1 050 ₽ с сохраненной карты?", False),
+        ("Да", True, "2D, воскресенье, 6 декабря, 17:00. Предоплата 1 050 ₽. Удобно время?", False),
+        ("Да", False, "2D, воскресенье, 6 декабря, 17:00. Списать 1 050 ₽ с сохраненной карты?", False),
+    ],
+)
+async def test_s9_charges_only_after_confirmed_quote(factory, setup, answer, confirm, quote, allow):
+    import json
+
+    from bron.agents.payment_tools import payment_tools
+    from bron.core.payments import PaymentPurpose, PaymentRecord
+    from tests.core.test_repeat_payment import InstantGateway
+
+    ctx, two_d = setup
+    gw = InstantGateway()
+    tools, schemas = payment_tools(lambda _tid: gw)
+    llm = ScriptedLLM(
+        [
+            [("set_contact", {"phone": "89100001122"})],
+            [("hold_slot", {"service_id": two_d, "start": "2026-12-06T14:00"})],
+            "Хотите сохранить карту для следующих записей?",
+            [("get_payment_link", {"save_card": True})],
+            "Ссылка на предоплату",
+        ]
+    )
+    agent = ClientAgent(llm, None, tools, schemas)
+    await agent.reply(ctx, "Бронь на 2D в 14:00, телефон 89100001122")
+    await agent.reply(ctx, "Да")
+    assert gw.created[0]["save_payment_method"] == "optional"
+    gw.pay("pay-0001", method_id="pm-777", saved=True)
+    llm.script = [[("check_payment", {})], "Оплата пришла"]
+    await agent.reply(ctx, "Я оплатила")
+
+    llm.script = [[("hold_slot", {"service_id": two_d, "start": "2026-12-06T17:00"})], quote]
+    await agent.reply(ctx, "Запишите снова на 2D в воскресенье в 17:00")
+    llm.script = [[("pay_with_saved_card", {"confirm": confirm})], "Проверила"]
+    reply = await agent.reply(ctx, answer)
+    result = json.loads(llm.seen[-1][-1]["content"])
+    with factory() as s:
+        b = s.get(Booking, reply.booking_id)
+        if allow:
+            assert result["status"] == "paid" and b.status is BookingStatus.PAID
+            assert gw.created[1]["payment_method_id"] == "pm-777"
+            assert (
+                s.scalars(select(PaymentRecord).where(PaymentRecord.booking_id == b.id)).one().purpose
+                is PaymentPurpose.REPEAT
+            )
+        else:
+            assert result["error"] == "Сначала подтвердите сумму у клиента"
+            assert b.status is BookingStatus.HOLD and len(gw.created) == 1
+
+    other = open_conversation(factory, ctx.tenant_id, Channel.CHAT, "web-other", NOW)
+    other_ctx = ToolContext(factory, ctx.tenant_id, other, Channel.CHAT, lambda: NOW)
+    llm.script = [
+        [("set_contact", {"phone": "89100001122"})],
+        [("hold_slot", {"service_id": two_d, "start": "2026-12-06T11:00"})],
+        "2D, воскресенье, 6 декабря, 11:00. Списать 1 050 ₽ с сохраненной карты?",
+        [("pay_with_saved_card", {"confirm": True})],
+        "Проверила",
+    ]
+    await agent.reply(other_ctx, "2D в 11:00. Телефон 89100001122")
+    await agent.reply(other_ctx, "Да")
+    assert "error" in json.loads(llm.seen[-1][-1]["content"])
+    assert len(gw.created) == (2 if allow else 1)
+
+
 async def test_s8_reschedule_paid_booking_with_scripted_model(factory, setup) -> None:
     import json
 
