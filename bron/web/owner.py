@@ -67,6 +67,8 @@ STEP_RU = {
     "cancel_booking": "отменил бронь",
     "reschedule_booking": "перенес запись",
     "join_waitlist": "поставил в очередь",
+    "get_waitlist_status": "проверил заявку в очереди",
+    "cancel_waitlist": "отменил заявку в очереди",
     "handoff_to_owner": "передал вопрос вам",
     "pay_with_saved_card": "списал предоплату с сохраненной карты",
     "get_balance_link": "выдал ссылку на остаток",

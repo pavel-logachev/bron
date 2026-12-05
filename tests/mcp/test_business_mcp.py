@@ -1,11 +1,11 @@
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from bron.agents.payment_tools import payment_tools
 from bron.config import Settings
 from bron.core.booking import Booking, BookingStatus
 from bron.core.journal import AgentStep
@@ -41,14 +41,21 @@ class Mcp:
 @pytest.fixture
 def mcp(tmp_path) -> Mcp:
     app = create_app(
-        Settings(database_path=str(tmp_path / "mcp.db"), yookassa_mcp_token="test-token"), workers=False
+        Settings(
+            _env_file=None,
+            database_path=str(tmp_path / "mcp.db"),
+            secret_key="",
+            yookassa_mcp_token="test-token",
+        ),
+        workers=False,
     )
     services = app.state.services
     with services.factory() as s:
         seed_yulia(s)
         s.commit()
     gw = FakeGateway()
-    services.mcp.handlers["get_payment_link"] = payment_tools(lambda _tid: gw)[0]["get_payment_link"]
+    services.mcp.now = lambda: datetime(2026, 12, 5, 12, tzinfo=UTC)
+    services.mcp.gw_for = lambda _tid: gw
     return Mcp(TestClient(app), gw, app)
 
 
@@ -62,6 +69,16 @@ def test_initialize_and_tools_list(mcp: Mcp) -> None:
     assert body["protocolVersion"] == "2025-06-18"
     assert body["serverInfo"]["title"] == "Бронь: Реснички от Юли"
     assert r.headers["Mcp-Session-Id"]
+    for marker in (
+        "Europe/Moscow",
+        "get_waitlist_status",
+        "cancel_waitlist",
+        "access_key",
+        "waitlist_key",
+        "не логируйте",
+        "payment_status",
+    ):
+        assert marker in body["instructions"]
     assert mcp.c.post(URL, json={"jsonrpc": "2.0", "method": "notifications/initialized"}).status_code == 202
     names = [t["name"] for t in mcp.rpc("tools/list")["result"]["tools"]]
     assert names == [
@@ -72,6 +89,8 @@ def test_initialize_and_tools_list(mcp: Mcp) -> None:
         "get_booking_status",
         "reschedule_booking",
         "join_waitlist",
+        "get_waitlist_status",
+        "cancel_waitlist",
         "cancel_booking",
     ]
 
@@ -101,13 +120,22 @@ def test_external_assistant_books_and_gets_link(mcp: Mcp) -> None:
     data = held["structuredContent"]
     assert data["status"] == "hold" and data["prepay"] == "1 050 ₽" and data["access_key"]
     ref = {"booking_id": data["booking_id"], "access_key": data["access_key"]}
+    before = mcp.tool("get_booking_status", **ref)["structuredContent"]
+    assert (before["booking_status"], before["payment_status"]) == ("hold", "no_payment")
     link = mcp.tool("get_payment_link", **ref)["structuredContent"]
+    assert (link["status"], link["booking_status"], link["payment_status"]) == ("link", "hold", "pending")
     assert link["payment_url"].startswith("https://yoomoney.ru/") and link["amount"] == "1 050 ₽"
     assert mcp.gw.created[0]["amount_kop"] == 105_000
     again = mcp.tool("get_payment_link", **ref)["structuredContent"]
     assert again["payment_url"] == link["payment_url"] and len(mcp.gw.created) == 1
     status = mcp.tool("get_booking_status", **ref)["structuredContent"]
     assert status["booking"]["status"] == "hold"
+    assert (status["booking_status"], status["payment_status"]) == ("hold", "pending")
+    mcp.gw.pay(next(iter(mcp.gw.payments)))
+    paid = mcp.tool("get_payment_link", **ref)["structuredContent"]
+    assert (paid["booking_status"], paid["payment_status"]) == ("paid", "paid")
+    status = mcp.tool("get_booking_status", **ref)["structuredContent"]
+    assert (status["booking_status"], status["payment_status"]) == ("paid", "paid")
 
 
 def test_access_key_required(mcp: Mcp) -> None:
@@ -115,7 +143,11 @@ def test_access_key_required(mcp: Mcp) -> None:
         "structuredContent"
     ]
     wrong = mcp.tool("get_booking_status", booking_id=held["booking_id"], access_key="guess")
-    assert wrong["isError"] and "access_key" in wrong["structuredContent"]["error"]
+    assert wrong["isError"] and wrong["structuredContent"]["code"] == "booking_access_denied"
+    assert (
+        "access_key" in wrong["structuredContent"]["error"]
+        and "hold_slot" in wrong["structuredContent"]["error"]
+    )
     stolen = mcp.tool("cancel_booking", booking_id=held["booking_id"], access_key="")
     assert stolen["isError"]
     cyrillic = mcp.tool("get_booking_status", booking_id=held["booking_id"], access_key="ключ")
@@ -124,7 +156,7 @@ def test_access_key_required(mcp: Mcp) -> None:
         assert s.get(Booking, held["booking_id"]).status is BookingStatus.HOLD
 
 
-def test_extra_arguments_do_not_change_amount(mcp: Mcp) -> None:
+def test_extra_arguments_cannot_create_booking(mcp: Mcp) -> None:
     held = mcp.tool(
         "hold_slot",
         service_id=1,
@@ -133,10 +165,10 @@ def test_extra_arguments_do_not_change_amount(mcp: Mcp) -> None:
         phone="89160009999",
         amount=1,
         price_kop=100,
-    )["structuredContent"]
+    )
+    assert held["isError"] and held["structuredContent"]["code"] == "unexpected_argument"
     with mcp.app.state.services.factory() as s:
-        b = s.get(Booking, held["booking_id"])
-        assert b.prepay_kop == 90_000 and b.price_kop == 300_000
+        assert s.query(Booking).count() == 0
 
 
 def test_one_unpaid_hold_per_contact(mcp: Mcp) -> None:
@@ -221,7 +253,8 @@ def test_waitlist_gets_freed_slot(mcp: Mcp) -> None:
     )
     assert not queued["isError"] and queued["structuredContent"]["status"] == "waiting", queued
     again = mcp.tool("join_waitlist", service_id=1, date="2026-12-20", name="Б", phone="89160007701")
-    assert not again["isError"]  # повторная заявка не дублируется
+    assert again["isError"] and again["structuredContent"]["code"] == "waitlist_exists"
+    assert "waitlist_key" not in again["structuredContent"]  # знание телефона не дает ключ
     with mcp.app.state.services.factory() as s:
         from bron.core.waitlist import WaitlistEntry
 
