@@ -155,7 +155,7 @@ async def parse_state(
             ],
             [STATE_TOOL],
             temperature=0.0,
-            max_tokens=4000,
+            max_tokens=8000,
         )
         call = next((call for call in reply.tool_calls if call.name == "save_state"), None)
         if call is None:

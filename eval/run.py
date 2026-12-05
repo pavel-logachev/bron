@@ -334,7 +334,11 @@ async def _run(
         # Резерв выключен, иначе сравнение измеряло бы смесь моделей.
         llm = LLM(auth=auth, folder_id=folder, model=model, http=http) if auth and folder else None
         if llm is not None:
-            FIXTURE_LLM.set(LLM(auth=auth, folder_id=folder, model=model, http=http, timeout=180.0))
+            FIXTURE_LLM.set(
+                LLM(
+                    auth=auth, folder_id=folder, model=model, http=http, timeout=180.0, reasoning_effort="low"
+                )
+            )
         return await run_cases(cases, now, llm, cache=cache, jobs_limit=jobs)
 
 
