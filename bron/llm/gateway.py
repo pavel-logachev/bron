@@ -100,8 +100,11 @@ class LLM:
         timeout: float = 40.0,
         http: httpx.AsyncClient | None = None,
         journal: Journal | None = None,
+        reasoning_effort: str | None = None,
     ) -> None:
         self._auth = auth
+        # none | low | medium | high. Пусто – по умолчанию модели. Рассуждения тратят max_tokens.
+        self.reasoning_effort = reasoning_effort
         self.folder_id = folder_id
         self.model = model
         self.fallback_model = fallback_model
@@ -132,6 +135,8 @@ class LLM:
         }
         if tools:
             body["tools"] = tools
+        if self.reasoning_effort:
+            body["reasoning_effort"] = self.reasoning_effort
         headers = {"Authorization": self._auth, "x-folder-id": self.folder_id}
         started = time.monotonic()
         client = self._http or httpx.AsyncClient(timeout=self.timeout)
