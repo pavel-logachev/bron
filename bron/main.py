@@ -16,6 +16,7 @@ from bron.mcp.http import router as mcp_router
 from bron.services import Services
 from bron.web.onboard import router as onboard_router
 from bron.web.owner import router as owner_router
+from bron.web.owner_agent import router as owner_agent_router
 from bron.web.routes import router
 
 
@@ -55,6 +56,7 @@ def create_app(settings: Settings | None = None, *, workers: bool = True) -> Fas
     app.include_router(mcp_router)
     app.include_router(onboard_router)
     app.include_router(owner_router)
+    app.include_router(owner_agent_router)
 
     @app.get("/health")
     def health() -> dict[str, str]:

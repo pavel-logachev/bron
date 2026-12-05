@@ -334,8 +334,14 @@ def expire_holds(s: Session, now: datetime) -> list[Booking]:
     return expired
 
 
-def cancel_hold(s: Session, booking: Booking, now: datetime) -> Booking:
-    """Отмена hold и передача окна атомарны; запрос на возврат фиксирует вызывающий код."""
+def cancel_hold(
+    s: Session, booking: Booking, now: datetime, *, unpaid_only: bool = False, commit: bool = True
+) -> Booking:
+    """Атомарно снимает hold и передает окно очереди.
+
+    При commit=False вызывающий код обязан держать _booking_lock до фиксации транзакции.
+    unpaid_only запрещает перевод оплаченной брони в запрос на отмену.
+    """
     from bron.core.waitlist import WaitlistStatus, _finish_offer, _offer_after_release
 
     with _booking_lock:
@@ -344,8 +350,9 @@ def cancel_hold(s: Session, booking: Booking, now: datetime) -> Booking:
             _set(booking, BookingStatus.CANCELLED, now)
             _finish_offer(s, booking.id, WaitlistStatus.EXPIRED)
             _offer_after_release(s, booking, now)
-            s.commit()
-        elif booking.status is BookingStatus.PAID:
+            if commit:
+                s.commit()
+        elif booking.status is BookingStatus.PAID and not unpaid_only:
             _set(booking, BookingStatus.CANCEL_REQUESTED, now)
             s.flush()
         else:
