@@ -191,3 +191,41 @@ async def test_waitlist_keeps_fifo_and_links_only_the_current_client(tmp_path):
             assert (await gateway.get_payment("payment-1")).status == "succeeded"
     finally:
         engine.dispose()
+
+
+async def test_overlapping_snapshot_bookings_go_to_inactive_snapshot_master(tmp_path):
+    from sqlalchemy import select
+
+    from bron.agents.client import open_conversation
+    from bron.core.booking import Booking, BookingStatus, Channel
+    from bron.core.journal import Conversation
+    from bron.core.models import Staff
+    from bron.db import init_db, make_engine, make_session_factory
+    from eval.fake_gateway import FakeGateway
+    from eval.fixtures import FixtureCache, build_tenant
+    from eval.state import SNAPSHOT_MASTER, StateSpec, apply_state
+
+    engine = make_engine(str(tmp_path / "test.db"))
+    init_db(engine)
+    factory = make_session_factory(engine)
+    case = parse_case({"context": {"price_list": PRICE}}, 1)
+    try:
+        with factory() as db:
+            tenant = await build_tenant(db, case, FixtureModel(), FixtureCache(None))
+            conv = db.get(Conversation, open_conversation(factory, tenant.id, Channel.OWNER, "eval", NOW))
+            paid = {"service": "Чистка", "status": "paid"}
+            state = StateSpec.model_validate(
+                {
+                    "bookings": [
+                        {**paid, "start": "2026-12-08T14:00", "client": {"name": "Анна"}},
+                        {**paid, "start": "2026-12-08T14:00", "client": {"name": "Маша"}},
+                    ]
+                }
+            )
+            await apply_state(db, tenant, FakeGateway(), state, NOW, Channel.OWNER, conv)
+            bookings = list(db.scalars(select(Booking)))
+            assert [b.status for b in bookings] == [BookingStatus.PAID] * 2
+            extra = db.scalars(select(Staff).where(Staff.name == SNAPSHOT_MASTER)).one()
+            assert extra.active is False and len({b.staff_id for b in bookings}) == 2
+    finally:
+        engine.dispose()
