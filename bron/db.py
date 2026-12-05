@@ -42,9 +42,13 @@ def init_db(engine: Engine) -> None:
     with engine.begin() as conn:
         # SQLite: проверка схемы и ALTER под одной блокировкой записи.
         conn.exec_driver_sql("BEGIN IMMEDIATE")
-        if not any(row[1] == "policy" for row in conn.exec_driver_sql("PRAGMA table_info(tenants)")):
-            column = CreateColumn(models.Tenant.__table__.c.policy).compile(dialect=conn.dialect)
-            conn.exec_driver_sql(f"ALTER TABLE tenants ADD COLUMN {column}")
+        # Колонки, добавленные после первого запуска: только nullable, без перестройки таблиц.
+        for table in (models.Tenant.__table__, journal.OwnerTask.__table__):
+            have = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table.name})")}
+            for name in {"tenants": ("policy",), "owner_tasks": ("conversation_id",)}[table.name]:
+                if name not in have:
+                    column = CreateColumn(table.c[name]).compile(dialect=conn.dialect)
+                    conn.exec_driver_sql(f"ALTER TABLE {table.name} ADD COLUMN {column}")
 
 
 @contextmanager

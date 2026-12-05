@@ -271,3 +271,97 @@ def test_test_mode_marked_for_client_and_owner(owner) -> None:
     services.settings.yookassa_test_shop = False
     assert "Тестовая оплата" not in c.get("/t/yulia").text
     assert "Тестовый режим" not in c.get("/owner/yulia").text
+
+
+def test_owner_replies_to_client_from_handoff_task(owner) -> None:
+    from bron.core.journal import Conversation
+
+    c, services, _gw, key = owner
+    h = {"X-Owner-Key": key}
+    with services.factory() as s:
+        t = s.scalars(select(Tenant)).one()
+        conv = Conversation(
+            tenant_id=t.id,
+            channel="chat",
+            external_id="s" * 16,
+            messages=[],
+            created_at=utcnow(),
+            updated_at=utcnow(),
+        )
+        s.add(conv)
+        s.flush()
+        s.add(
+            OwnerTask(
+                tenant_id=t.id,
+                kind=OwnerTaskKind.HANDOFF,
+                conversation_id=conv.id,
+                text="Можно опоздать на 15 минут?",
+                created_at=utcnow(),
+            )
+        )
+        s.add(OwnerTask(tenant_id=t.id, kind=OwnerTaskKind.HANDOFF, text="Без диалога", created_at=utcnow()))
+        s.commit()
+        conv_id = conv.id
+    tasks = {x["text"]: x for x in c.get("/api/owner/yulia/state", headers=h).json()["tasks"]}
+    assert tasks["Можно опоздать на 15 минут?"]["can_reply"] and not tasks["Без диалога"]["can_reply"]
+    task_id = tasks["Можно опоздать на 15 минут?"]["id"]
+    assert c.post(f"/api/owner/yulia/tasks/{task_id}/reply", json={"text": "Да"}).status_code == 403
+    r = c.post(
+        f"/api/owner/yulia/tasks/{task_id}/reply", json={"text": "  Да, подождем 15 минут "}, headers=h
+    )
+    assert r.json() == {"status": "sent"}
+    with services.factory() as s:
+        assert s.get(Conversation, conv_id).messages[-1] == {
+            "role": "assistant",
+            "content": "Реснички от Юли: Да, подождем 15 минут",
+        }
+    assert [x["text"] for x in c.get("/api/owner/yulia/state", headers=h).json()["tasks"]] == ["Без диалога"]
+    other = tasks["Без диалога"]["id"]
+    assert c.post(f"/api/owner/yulia/tasks/{other}/reply", json={"text": "Да"}, headers=h).status_code == 409
+
+
+def test_init_db_adds_new_columns_to_old_database(tmp_path) -> None:
+    import sqlite3
+
+    from bron.db import init_db, make_engine
+
+    path = tmp_path / "old.db"
+    engine = make_engine(str(path))
+    init_db(engine)
+    engine.dispose()
+    con = sqlite3.connect(path)
+    con.execute("ALTER TABLE owner_tasks DROP COLUMN conversation_id")
+    con.commit()
+    con.close()
+    engine = make_engine(str(path))
+    init_db(engine)
+    with engine.connect() as conn:
+        cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(owner_tasks)")}
+    assert "conversation_id" in cols
+
+
+def test_background_status_reads_are_journaled_once_a_minute(tmp_path, monkeypatch) -> None:
+    import bron.services as services_mod
+
+    services = create_app(
+        Settings(database_path=str(tmp_path / "r.db"), yookassa_mcp_token="t"), workers=False
+    ).state.services
+    written = []
+    monkeypatch.setattr(services, "write_journal_step", written.append)
+    monkeypatch.setattr(
+        services_mod.threading,
+        "Thread",
+        lambda target, args, daemon: type("T", (), {"start": lambda self: target(*args)})(),
+    )
+    clock = iter([100.0, 110.0, 170.0])
+    monkeypatch.setattr(services_mod, "monotonic", lambda: next(clock))
+    for _ in range(3):
+        services._yookassa_journal(1, "get_payment", {}, 5, True, None)
+    services._yookassa_journal(1, "create_payment", {}, 5, True, None)
+    services._yookassa_journal(1, "get_payment", {}, 5, False, "timeout")
+    assert [(x["name"], x["ok"]) for x in written] == [
+        ("get_payment", True),
+        ("get_payment", True),
+        ("create_payment", True),
+        ("get_payment", False),
+    ]

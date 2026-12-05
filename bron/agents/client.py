@@ -279,6 +279,7 @@ class ClientAgent:
                 OwnerTask(
                     tenant_id=ctx.tenant_id,
                     kind=OwnerTaskKind.HANDOFF,
+                    conversation_id=ctx.conversation_id,
                     text=reason,
                     created_at=to_db(ctx.now()),
                 )

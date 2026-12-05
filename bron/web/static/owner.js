@@ -101,7 +101,27 @@
       } else if (t.kind !== "handoff") {
         card.append(el("p", "task-meta refund-help", "Возврат сейчас недоступен. Проверьте статус платежа или возврата в ЮKassa."));
       }
-      const dismiss = el("button", "btn ghost", t.kind === "handoff" ? "Готово" : "Закрыть задачу без возврата");
+      if (t.can_reply) {
+        const reply = el("textarea", "input reply");
+        reply.rows = 2;
+        reply.maxLength = 1000;
+        reply.placeholder = "Ответ клиенту, он увидит его в чате";
+        reply.setAttribute("aria-label", "Ответ клиенту");
+        const sendBtn = el("button", "btn", "Ответить");
+        sendBtn.type = "button";
+        sendBtn.addEventListener("click", async () => {
+          if (!reply.value.trim()) { reply.focus(); return; }
+          sendBtn.disabled = reply.disabled = true;
+          try {
+            await api(`/tasks/${t.id}/reply`, {method: "POST", body: JSON.stringify({text: reply.value})});
+            toast("Ответ отправлен в чат клиента");
+            load();
+          } catch (e) { toast(e.message); sendBtn.disabled = reply.disabled = false; }
+        });
+        card.append(reply);
+        actions.append(sendBtn);
+      }
+      const dismiss = el("button", "btn ghost", t.kind === "handoff" ? (t.can_reply ? "Закрыть без ответа" : "Готово") : "Закрыть задачу без возврата");
       dismiss.type = "button";
       dismiss.addEventListener("click", async () => {
         dismiss.disabled = true;

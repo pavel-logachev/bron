@@ -41,6 +41,7 @@
 .btn.small { padding: 8px 14px; }
 .input { border: 1px solid #d6ccc9; border-radius: 10px; padding: 8px 10px; background: #fff; color: var(--ink); font: inherit; }
 .input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.input.reply { display: block; width: 100%; margin-top: 10px; resize: vertical; min-height: 64px; }
 
 .list .day { font-size: .82rem; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 14px 0 4px; }
 .list .day:first-child { margin-top: 0; }
