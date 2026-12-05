@@ -115,6 +115,46 @@ def test_unpaid_booking_has_one_checkout_after_move_and_no_checkout_after_cancel
     assert state["booking"] == cancelled["booking"] and state["history"] == cancelled["history"]
 
 
+def test_save_card_checkbox_reissues_link_with_card_saving(client, monkeypatch) -> None:
+    from bron.agents.payment_tools import payment_tools
+    from tests.agents.test_client_agent import NOW
+    from tests.core.test_payments import FakeGateway
+
+    c, app = client
+    gw = FakeGateway()
+    tools, schemas = payment_tools(lambda _tid: gw)
+    llm = ScriptedLLM(
+        [
+            [
+                ("set_contact", {"phone": "89100001122"}),
+                ("hold_slot", {"service_id": 3, "start": "2026-12-06T14:00"}),
+            ],
+            [("get_payment_link", {})],
+            "Ссылка",
+        ]
+    )
+    monkeypatch.setattr(routes, "utcnow", lambda: NOW)
+    monkeypatch.setattr(routes, "agent_of", lambda _services: ClientAgent(llm, None, tools, schemas))
+    monkeypatch.setattr(app.state.services, "gateway", lambda _tid: gw)
+    session = "s" * 16
+    assert c.post("/api/t/yulia/save-card", json={"session": session}).status_code == 409
+
+    held = c.post("/api/t/yulia/chat", json={"session": session, "text": "2D на 14:00, 89100001122"}).json()
+    assert held["booking"]["save_card"] == "available"
+    assert gw.created[0]["save_payment_method"] is None
+
+    r = c.post("/api/t/yulia/save-card", json={"session": session})
+    assert r.status_code == 200
+    booking = r.json()["booking"]
+    assert booking["save_card"] == "on" and booking["payment_url"] != held["booking"]["payment_url"]
+    assert len(gw.created) == 2 and gw.created[1]["save_payment_method"] == "optional"
+    assert gw.created[1]["amount_kop"] == gw.created[0]["amount_kop"]
+    # Повторная отметка не создает третий платеж.
+    assert c.post("/api/t/yulia/save-card", json={"session": session}).status_code == 200
+    assert len(gw.created) == 2
+    assert c.post("/api/t/yulia/save-card", json={"session": "x" * 16}).status_code == 409
+
+
 def test_booking_page_has_controls_for_the_pending_hold_and_prices(client) -> None:
     c, _ = client
     page = c.get("/t/yulia").text

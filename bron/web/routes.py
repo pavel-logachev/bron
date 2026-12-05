@@ -21,7 +21,15 @@ from bron.agents.tools import ToolContext, booking_info, rub, service_info
 from bron.core.booking import Booking, BookingStatus, Channel
 from bron.core.journal import Conversation
 from bron.core.models import Tenant
-from bron.core.payments import PaymentPurpose, PaymentRecord, PaymentStatus, active_payment, balance_due
+from bron.core.payments import (
+    PaymentError,
+    PaymentPurpose,
+    PaymentRecord,
+    PaymentStatus,
+    active_payment,
+    balance_due,
+    get_or_create_link,
+)
 from bron.core.timeutil import to_db, utcnow
 from bron.services import Services
 
@@ -35,6 +43,10 @@ STALE_PAYMENT_LINK = "[Старая ссылка на оплату отключ�
 class ChatIn(BaseModel):
     session: str = Field(min_length=8, max_length=64)
     text: str = Field(min_length=1, max_length=2000)
+
+
+class SessionIn(BaseModel):
+    session: str = Field(min_length=8, max_length=64)
 
 
 def services_of(request: Request) -> Services:
@@ -74,6 +86,12 @@ def booking_state(s: Session, tenant: Tenant, b: Booking) -> dict[str, Any]:
         rec = active_payment(s, b.id, purpose)
         if rec and rec.status is PaymentStatus.PENDING and rec.confirmation_url:
             info.update(payment_url=rec.confirmation_url, payment_amount=rub(rec.amount_kop))
+            if status is BookingStatus.HOLD:
+                # Галочка в карточке: согласие на сохранение карты – отдельное действие клиента.
+                if rec.save_card:
+                    info["save_card"] = "on"
+                elif b.client.saved_card_consent_at is None:
+                    info["save_card"] = "available"
     return info
 
 
@@ -197,14 +215,42 @@ def booking(request: Request, slug: str, session: str) -> dict[str, Any]:
     services = services_of(request)
     t = tenant_by_slug(services, slug)
     with services.factory() as s:
-        conv = s.scalars(
-            select(Conversation).where(
-                Conversation.tenant_id == t.id,
-                Conversation.channel == Channel.CHAT.value,
-                Conversation.external_id == session,
+        return chat_state(s, t, _conversation(s, t, session))
+
+
+@router.post("/api/t/{slug}/save-card")
+async def save_card(request: Request, slug: str, body: SessionIn) -> dict[str, Any]:
+    """Клиент отметил «Запомнить карту»: та же бронь, новая ссылка с сохранением способа оплаты."""
+    services = services_of(request)
+    t = tenant_by_slug(services, slug)
+    with services.factory() as s:
+        conv = _conversation(s, t, body.session)
+        b = s.get(Booking, conv.booking_id) if conv and conv.booking_id else None
+        if (
+            b is None
+            or b.tenant_id != t.id
+            or b.client_id != conv.client_id
+            or b.status is not BookingStatus.HOLD
+            or b.client.saved_card_consent_at is not None
+        ):
+            raise HTTPException(409, "Нет брони, которая ждет оплаты")
+        try:
+            await get_or_create_link(
+                s, services.gateway(t.id), b, utcnow(), save_card=True, conversation_id=conv.id
             )
-        ).first()
+        except PaymentError as e:
+            raise HTTPException(409, e.message) from e
         return chat_state(s, t, conv)
+
+
+def _conversation(s: Session, t: Tenant, session: str) -> Conversation | None:
+    return s.scalars(
+        select(Conversation).where(
+            Conversation.tenant_id == t.id,
+            Conversation.channel == Channel.CHAT.value,
+            Conversation.external_id == session,
+        )
+    ).first()
 
 
 __all__ = ["router", "rub"]
