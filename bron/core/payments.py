@@ -207,6 +207,21 @@ def active_payment(
     ).first()
 
 
+def balance_due(s: Session, b: Booking) -> int:
+    """Неоплаченный остаток по зафиксированной цене брони."""
+    paid = s.scalar(
+        select(PaymentRecord.id)
+        .where(
+            PaymentRecord.booking_id == b.id,
+            PaymentRecord.purpose == PaymentPurpose.BALANCE,
+            PaymentRecord.superseded.is_(False),
+            PaymentRecord.status == PaymentStatus.SUCCEEDED,
+        )
+        .limit(1)
+    )
+    return 0 if paid else max(0, b.price_kop - b.prepay_kop)
+
+
 def rub_text(kop: int) -> str:
     rubles, kopecks = divmod(kop, 100)
     whole = f"{rubles:,}".replace(",", "\u00a0")
@@ -214,15 +229,16 @@ def rub_text(kop: int) -> str:
     return f"{whole}{fraction}\u00a0₽"
 
 
-def notify_client(s: Session, b: Booking, text: str, now: datetime) -> None:
+def notify_client(s: Session, b: Booking, text: str, now: datetime, *, event: str = "payment") -> bool:
     """Сообщение клиенту в его диалог: веб-чат покажет его, Telegram отправит (задача #12)."""
     conv = s.scalars(
         select(Conversation).where(Conversation.booking_id == b.id).order_by(Conversation.id.desc())
     ).first()
     if conv is None:
-        return
-    conv.messages = [*(conv.messages or []), {"role": "assistant", "content": text, "event": "payment"}]
+        return False
+    conv.messages = [*(conv.messages or []), {"role": "assistant", "content": text, "event": event}]
     conv.updated_at = to_db(now)
+    return True
 
 
 async def apply_status(s: Session, rec: PaymentRecord, yk: YkPayment, now: datetime) -> str:
@@ -280,6 +296,23 @@ def _apply_status(s: Session, rec: PaymentRecord, yk: YkPayment, now: datetime) 
         )
         s.commit()
         return "superseded_paid"
+    if rec.purpose is PaymentPurpose.BALANCE:
+        if b.status not in (BookingStatus.PAID, BookingStatus.DONE):
+            s.add(
+                OwnerTask(
+                    tenant_id=rec.tenant_id,
+                    kind=OwnerTaskKind.LATE_PAYMENT,
+                    booking_id=b.id,
+                    payment_id=rec.id,
+                    text=f"Остаток по брони №{b.id} получен после запроса отмены или снятия брони. Проверьте возврат.",
+                    created_at=to_db(now),
+                )
+            )
+        notify_client(
+            s, b, f"Остаток {rub_text(rec.amount_kop)} получен. Чек ЮKassa придет на ваш контакт.", now
+        )
+        s.commit()
+        return "balance_paid"
     if b.status in (BookingStatus.PAID, BookingStatus.CANCEL_REQUESTED, BookingStatus.DONE):
         s.commit()
         return "paid"
@@ -381,6 +414,11 @@ async def pay_with_saved_card(
     return await _pay(s, gw, booking, now, PaymentPurpose.REPEAT, conversation_id=conversation_id)
 
 
+async def get_or_create_balance_link(s: Session, gw: Gateway, booking: Booking, now: datetime) -> LinkResult:
+    """Ссылка на остаток по оплаченной брони с чеком полного расчета (S10)."""
+    return await _pay(s, gw, booking, now, PaymentPurpose.BALANCE)
+
+
 async def _pay(
     s: Session,
     gw: Gateway,
@@ -423,17 +461,27 @@ async def _pay_locked(
             or (conversation_id is not None and not can_use_saved_card(s, b, conversation_id))
         ):
             raise PaymentError("no_saved_card", "В этом диалоге нет сохраненной карты с согласием клиента")
-    if b.status is BookingStatus.PAID:
-        return LinkResult("paid", amount_kop=amount, message="Предоплата уже получена")
-    if b.status is not BookingStatus.HOLD or (
+    paid_message = "Предоплата уже получена"
+    if purpose is PaymentPurpose.BALANCE:
+        if b.status is not BookingStatus.PAID:
+            raise PaymentError("not_paid", "Остаток можно оплатить только по оплаченной брони")
+        amount = b.price_kop - b.prepay_kop
+        if amount <= 0:
+            return LinkResult("no_balance", message="Остатка к оплате нет")
+        paid_message = "Остаток уже получен"
+        if not balance_due(s, b):
+            return LinkResult("paid", amount_kop=amount, message=paid_message)
+    elif b.status is BookingStatus.PAID:
+        return LinkResult("paid", amount_kop=amount, message=paid_message)
+    elif b.status is not BookingStatus.HOLD or (
         purpose is PaymentPurpose.REPEAT and (not b.hold_expires_at or b.hold_expires_at <= to_db(now))
     ):
         raise PaymentError("not_on_hold", "Бронь снята или отменена, нужна новая бронь")
     old = active_payment(s, b.id, purpose)
     if old is not None:
         result = await _check_payment(s, gw, old, now)
-        if result == "paid":
-            return LinkResult("paid", amount_kop=amount, message="Предоплата уже получена")
+        if result in ("paid", "balance_paid"):
+            return LinkResult("paid", amount_kop=amount, message=paid_message)
         if result == "unknown":
             return _unknown(amount)
         if old.status is PaymentStatus.WAITING_FOR_CAPTURE or (
@@ -453,7 +501,17 @@ async def _pay_locked(
         s.refresh(b)
         if b.start_at != start or b.status is not BookingStatus.HOLD:
             raise PaymentError("confirmation_required", "Сначала подтвердите сумму у клиента")
-    receipt, mode = prepay_receipt(t, b)
+    if purpose is PaymentPurpose.BALANCE:
+        s.refresh(b)
+        if b.status is not BookingStatus.PAID:
+            raise PaymentError("not_paid", "Остаток можно оплатить только по оплаченной брони")
+        mode: PaymentMode = "full_payment"  # SPEC §5: в том числе при оплате до визита.
+        item = ReceiptItem(
+            description=b.service.name[:128], amount_kop=amount, vat_code=b.service.vat_code or t.vat_code
+        )
+        receipt = build_receipt(_contact(b.client), [item], t.tax_system_code, mode, amount_kop=amount)
+    else:
+        receipt, mode = prepay_receipt(t, b)
     args = (
         {"payment_method_id": method_id}
         if method_id
@@ -465,7 +523,7 @@ async def _pay_locked(
         yk = None
     except YooKassaError as e:
         raise PaymentError(e.code, "ЮKassa отклонила платеж: " + e.description) from e
-    if old is not None and old.status is PaymentStatus.PENDING:
+    if old is not None and old.status is PaymentStatus.PENDING and (yk is None or yk.status != "canceled"):
         old.superseded = True
     rec = PaymentRecord(
         tenant_id=b.tenant_id,
@@ -491,7 +549,7 @@ async def _pay_locked(
         result = (
             LinkResult("link", url=rec.confirmation_url, amount_kop=amount)
             if rec.status is PaymentStatus.PENDING and rec.confirmation_url
-            else LinkResult(status, amount_kop=amount)
+            else LinkResult("paid" if status == "balance_paid" else status, amount_kop=amount)
         )
     return result
 

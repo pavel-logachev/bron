@@ -258,6 +258,42 @@ async def test_s9_charges_only_after_confirmed_quote(factory, setup, answer, con
     assert len(gw.created) == (2 if allow else 1)
 
 
+async def test_s10_agent_returns_balance_link_and_checks_it(factory, setup) -> None:
+    import json
+
+    from bron.agents.payment_tools import payment_tools
+    from tests.core.test_payments import FakeGateway
+
+    ctx, two_d = setup
+    gw = FakeGateway()
+    tools, schemas = payment_tools(lambda _tid: gw)
+    llm = ScriptedLLM(
+        [
+            [("set_contact", {"phone": "89100001122"})],
+            [("hold_slot", {"service_id": two_d, "start": "2026-12-06T14:00"})],
+            [("get_payment_link", {})],
+            "Ссылка на предоплату",
+            [("check_payment", {})],
+            "Предоплата получена",
+            [("get_balance_link", {})],
+            "Ссылка на остаток 2 450 ₽: https://yoomoney.ru/checkout/2",
+            [("check_payment", {"balance": True})],
+            "Остаток получен",
+        ]
+    )
+    agent = ClientAgent(llm, None, tools, schemas)
+    await agent.reply(ctx, "2D в 14:00, телефон 89100001122")
+    gw.pay("pay-0001")
+    await agent.reply(ctx, "Предоплата внесена")
+    await agent.reply(ctx, "Хочу заранее оплатить остаток")
+    link = json.loads(llm.seen[-1][-1]["content"])
+    assert link["payment_url"].endswith("/2") and link["amount"] == "2 450 ₽"
+    gw.pay("pay-0002")
+    await agent.reply(ctx, "Я оплатила остаток")
+    result = json.loads(llm.seen[-1][-1]["content"])
+    assert result["payment"] == "balance_paid" and result["pay_on_site"] == "0 ₽"
+
+
 async def test_s8_reschedule_paid_booking_with_scripted_model(factory, setup) -> None:
     import json
 

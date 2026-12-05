@@ -1,4 +1,4 @@
-"""Инструменты оплаты для агента клиента: ссылка на предоплату и проверка оплаты."""
+"""Инструменты оплаты для агента клиента: предоплата, повторное списание и остаток."""
 
 from __future__ import annotations
 
@@ -13,8 +13,11 @@ from bron.core.models import Tenant
 from bron.core.payments import (
     Gateway,
     PaymentError,
+    PaymentPurpose,
     active_payment,
+    balance_due,
     check_payment,
+    get_or_create_balance_link,
     get_or_create_link,
     pay_with_saved_card,
 )
@@ -58,6 +61,12 @@ def _quoted_booking(text: str, info: dict, amount: int) -> bool:
 
 def payment_tools(gw_for: Callable[[int], Gateway]) -> tuple[dict, list]:
     async def payment_link(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+        return await link(ctx, args, balance=False)
+
+    async def balance_link(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+        return await link(ctx, args, balance=True)
+
+    async def link(ctx: ToolContext, args: dict[str, Any], *, balance: bool) -> dict[str, Any]:
         with ctx.factory() as s:
             conv = _conv(s, ctx)
             b = _current_booking(s, conv)
@@ -65,26 +74,32 @@ def payment_tools(gw_for: Callable[[int], Gateway]) -> tuple[dict, list]:
             if b is None or t is None:
                 return {"error": "Сначала поставьте бронь через hold_slot"}
             try:
-                r = await get_or_create_link(
-                    s,
-                    gw_for(ctx.tenant_id),
-                    b,
-                    ctx.now(),
-                    save_card=(
-                        args.get("save_card") is True
-                        and ctx.channel in (Channel.CHAT, Channel.TELEGRAM)
-                        and ctx.initial_booking_id == b.id
-                        and _affirmative(ctx.user_text)
-                        and "сохранить карту" in _previous_reply(conv.messages or [], b.id).lower()
-                    ),
-                    conversation_id=conv.id,
+                r = await (
+                    get_or_create_balance_link(s, gw_for(ctx.tenant_id), b, ctx.now())
+                    if balance
+                    else get_or_create_link(
+                        s,
+                        gw_for(ctx.tenant_id),
+                        b,
+                        ctx.now(),
+                        save_card=(
+                            args.get("save_card") is True
+                            and ctx.channel in (Channel.CHAT, Channel.TELEGRAM)
+                            and ctx.initial_booking_id == b.id
+                            and _affirmative(ctx.user_text)
+                            and "сохранить карту" in _previous_reply(conv.messages or [], b.id).lower()
+                        ),
+                        conversation_id=conv.id,
+                    )
                 )
             except PaymentError as e:
                 return {"error": e.message}
             out: dict[str, Any] = {
-                "status": r.status,
-                "amount": rub(r.amount_kop),
                 **booking_info(b, t.timezone),
+                "status": r.status,
+                "booking_status": b.status.value,
+                "amount": rub(r.amount_kop),
+                "pay_on_site": rub(balance_due(s, b)),
             }
             if r.url:
                 out["payment_url"] = r.url
@@ -102,18 +117,32 @@ def payment_tools(gw_for: Callable[[int], Gateway]) -> tuple[dict, list]:
             t = s.get(Tenant, ctx.tenant_id)
             if b is None or t is None:
                 return {"error": "Брони нет"}
-            rec = active_payment(s, b.id)
-            result = await check_payment(s, gw_for(ctx.tenant_id), rec, ctx.now()) if rec else "no_payment"
+            balance = args.get("balance") is True
+            rec = active_payment(s, b.id, PaymentPurpose.BALANCE if balance else PaymentPurpose.PREPAY)
+            if rec:
+                result = await check_payment(s, gw_for(ctx.tenant_id), rec, ctx.now())
+            elif balance and b.price_kop > b.prepay_kop and not balance_due(s, b):
+                result = "balance_paid"
+            elif not balance and b.status.value == "paid":
+                result = "paid"
+            else:
+                result = "no_payment"
             s.refresh(b)
             meaning = {
                 "paid": "Оплата получена, запись подтверждена",
+                "balance_paid": "Остаток получен",
                 "pending": "Оплата пока не поступила",
                 "canceled": "Платеж не прошел, можно выдать новую ссылку",
                 "late_payment": "Оплата пришла после снятия брони, окно занято – вопрос передан владельцу",
                 "no_payment": "Ссылка еще не выдавалась",
                 "unknown": "Проверяем, создан ли платеж",
             }
-            return {"payment": result, "meaning": meaning.get(result, result), **booking_info(b, t.timezone)}
+            return {
+                **booking_info(b, t.timezone),
+                "payment": result,
+                "meaning": meaning.get(result, result),
+                "pay_on_site": rub(balance_due(s, b)),
+            }
 
     async def saved_card(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         if (
@@ -149,6 +178,7 @@ def payment_tools(gw_for: Callable[[int], Gateway]) -> tuple[dict, list]:
 
     tools = {
         "get_payment_link": payment_link,
+        "get_balance_link": balance_link,
         "check_payment": payment_check,
         "pay_with_saved_card": saved_card,
     }
@@ -171,7 +201,12 @@ def payment_tools(gw_for: Callable[[int], Gateway]) -> tuple[dict, list]:
         ),
         fn(
             "check_payment",
-            "Проверить в ЮKassa, пришла ли оплата. Вызывайте, когда клиент пишет «оплатил» или спрашивает о статусе.",
+            "Проверить в ЮKassa, пришла ли оплата. Для проверки остатка передайте balance=true, иначе проверяется предоплата.",
+            {"balance": {"type": "boolean"}},
+        ),
+        fn(
+            "get_balance_link",
+            "Ссылка на оплату остатка по текущей оплаченной записи. Вызывайте, если клиент хочет оплатить остаток заранее. Отправьте ссылку целиком.",
             {},
         ),
     ]

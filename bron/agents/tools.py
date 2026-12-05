@@ -272,9 +272,10 @@ def booking_info(b: Booking, tz: str) -> dict[str, Any]:
 
 
 def _dialog_booking_info(s: Session, b: Booking, t: Tenant, ctx: ToolContext) -> dict[str, Any]:
-    from bron.core.payments import can_use_saved_card
+    from bron.core.payments import balance_due, can_use_saved_card
 
     info = booking_info(b, t.timezone)
+    info["pay_on_site"] = rub(balance_due(s, b))
     if ctx.channel in (Channel.CHAT, Channel.TELEGRAM):
         info["can_pay_with_saved_card"] = can_use_saved_card(s, b, ctx.conversation_id)
     return info
