@@ -209,3 +209,55 @@ def test_every_owner_tool_has_journal_label() -> None:
 
     names = {s["function"]["name"] for s in [*SCHEMAS, *PROPOSAL_SCHEMAS]}
     assert names == OWNER_STEP_RU.keys()
+
+
+def test_yookassa_calls_shown_in_owner_journal(owner) -> None:
+    # Вызовы MCP ЮKassa видны владельцу без аргументов, повторы фоновой проверки свернуты.
+    c, services, _gw, key = owner
+    with services.factory() as s:
+        tid = s.scalars(select(Tenant.id)).one()
+    for name, ok in [
+        ("create_payment", True),
+        ("get_payment", True),
+        ("get_payment", True),
+        ("get_payment", True),
+    ]:
+        services.write_journal_step(
+            {
+                "tenant_id": tid,
+                "kind": "yookassa",
+                "name": name,
+                "ok": ok,
+                "detail": {},
+                "created_at": utcnow(),
+            }
+        )
+    steps = c.get("/api/owner/yulia/state", headers={"X-Owner-Key": key}).json()["steps"]
+    assert [(x["who"], x["tool"], x["count"]) for x in steps[:2]] == [
+        ("MCP\u00a0ЮKassa", "get_payment", 3),
+        ("MCP\u00a0ЮKassa", "create_payment", 1),
+    ]
+    assert steps[1]["what"] == "создал платеж с чеком"
+
+
+def test_gateway_journal_records_call_without_arguments(tmp_path) -> None:
+    from bron.core.journal import AgentStep
+
+    services = create_app(
+        Settings(database_path=str(tmp_path / "j.db"), yookassa_mcp_token="t"), workers=False
+    ).state.services
+    with services.factory() as s:
+        tid = seed_yulia(s).id
+        s.commit()
+    gw = services.gateway(tid)
+    gw._journal("create_payment", {"receipt": {"customer": {"phone": "79990000000"}}}, 12, True, None)
+    for _ in range(50):
+        with services.factory() as s:
+            step = s.scalars(select(AgentStep).where(AgentStep.kind == "yookassa")).first()
+        if step:
+            break
+        import time
+
+        time.sleep(0.05)
+    assert step is not None and step.name == "create_payment" and step.duration_ms == 12
+    assert "7999" not in str(step.detail)

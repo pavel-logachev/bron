@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from functools import cached_property
+import threading
+from contextlib import suppress
+from functools import cached_property, partial
 
 from sqlalchemy.orm import Session, sessionmaker
 
 from bron.config import Settings
+from bron.core.journal import AgentStep
 from bron.core.models import Tenant
-from bron.core.timeutil import utcnow
+from bron.core.timeutil import to_db, utcnow
 from bron.core.vault import seal, unseal
 from bron.db import init_db, make_engine, make_session_factory
 from bron.llm.gateway import LLM
@@ -66,5 +69,28 @@ class Services:
                 if t is None:
                     raise ValueError("Бизнес не найден")
                 token = self.tenant_token(t)
-            self._gateways[tenant_id] = YooKassaMCP(self.settings.yookassa_mcp_url, token)
+            self._gateways[tenant_id] = YooKassaMCP(
+                self.settings.yookassa_mcp_url, token, journal=partial(self._yookassa_journal, tenant_id)
+            )
         return self._gateways[tenant_id]
+
+    def _yookassa_journal(
+        self, tenant_id: int, name: str, args: dict, duration_ms: int, ok: bool, error: str | None
+    ) -> None:
+        # Вызов MCP ЮKassa может идти внутри открытой транзакции брони: пишем журнал из потока,
+        # он дождется освобождения базы и не задержит сам платеж. Аргументы не храним – там чек.
+        step = {
+            "tenant_id": tenant_id,
+            "kind": "yookassa",
+            "name": name,
+            "ok": ok,
+            "detail": {"error": error} if error else {},
+            "duration_ms": duration_ms,
+            "created_at": to_db(utcnow()),
+        }
+        threading.Thread(target=self.write_journal_step, args=(step,), daemon=True).start()
+
+    def write_journal_step(self, step: dict) -> None:
+        with suppress(Exception), self.factory() as s:
+            s.add(AgentStep(**step))
+            s.commit()

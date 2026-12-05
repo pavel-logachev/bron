@@ -73,6 +73,16 @@ STEP_RU = {
     "pay_with_saved_card": "списал предоплату с сохраненной карты",
     "get_balance_link": "выдал ссылку на остаток",
 }
+# Вызовы MCP ЮKassa, записанные клиентом ЮKassa бизнеса.
+YOOKASSA_STEP_RU = {
+    "create_payment": "создал платеж с чеком",
+    "get_payment": "проверил статус платежа",
+    "get_payments": "сверил платежи",
+    "create_refund": "оформил возврат с чеком",
+    "get_refund": "проверил статус возврата",
+    "get_refunds": "сверил возвраты",
+    "get_receipts": "проверил чеки",
+}
 # Инструменты помощника владельца: в журнале подписаны отдельно от ИИ-администратора клиентов.
 OWNER_STEP_RU = {
     "list_bookings": "посмотрел записи",
@@ -220,25 +230,37 @@ def owner_state(request: Request, slug: str, x_owner_key: str = Header(default="
         steps = list(
             s.scalars(
                 select(AgentStep)
-                .where(AgentStep.tenant_id == t.id, AgentStep.kind.in_(("tool", "mcp")))
+                .where(AgentStep.tenant_id == t.id, AgentStep.kind.in_(("tool", "mcp", "yookassa")))
                 .order_by(AgentStep.id.desc())
-                .limit(40)
+                .limit(300)
             )
         )
-        step_rows = [
-            {
+        step_rows: list[dict] = []
+        for x in steps:
+            row = {
                 "time": from_db(x.created_at).astimezone(ZoneInfo(tz)).strftime("%H:%M:%S"),
                 "who": "ИИ-помощник покупателя через\u00a0MCP"
                 if x.kind == "mcp"
+                else "MCP\u00a0ЮKassa"
+                if x.kind == "yookassa"
                 else "Помощник владельца"
                 if x.name in OWNER_STEP_RU
                 else "ИИ-администратор",
-                "what": OWNER_STEP_RU.get(x.name) or STEP_RU.get(x.name, x.name),
+                "what": YOOKASSA_STEP_RU.get(x.name, x.name)
+                if x.kind == "yookassa"
+                else OWNER_STEP_RU.get(x.name) or STEP_RU.get(x.name, x.name),
                 "tool": x.name,
                 "ok": x.ok,
+                "count": 1,
             }
-            for x in steps
-        ]
+            last = step_rows[-1] if step_rows else None
+            # Фоновая проверка оплаты повторяет один и тот же вызов: показываем его одной строкой.
+            if last and (last["who"], last["tool"], last["ok"]) == (row["who"], row["tool"], row["ok"]):
+                last["count"] += 1
+                continue
+            if len(step_rows) == 40:
+                break
+            step_rows.append(row)
         paid_today = [b for b in bookings if b.status is BookingStatus.PAID]
         return {
             "name": t.name,

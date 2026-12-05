@@ -138,9 +138,9 @@
     box.innerHTML = "";
     if (!steps.length) { box.append(el("li", "empty", "Пока тихо.")); return; }
     for (const s of steps) {
-      const li = el("li", s.who.includes("MCP") ? "mcp" : "");
+      const li = el("li", s.who.includes("ЮKassa") ? "mcp yk" : s.who.includes("MCP") ? "mcp" : "");
       li.append(el("span", "t", s.time));
-      const what = el("span", "", s.what);
+      const what = el("span", "", s.count > 1 ? `${s.what} ×${s.count}` : s.what);
       if (!s.ok) what.append(" ", el("span", "badge bad", "ошибка"));
       li.append(what);
       const sub = el("span", "sub");
