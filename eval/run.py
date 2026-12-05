@@ -48,6 +48,13 @@ QUIET_FIELDS = (
     "passed",
     "failed_checks",
     "invariants",
+    # Счетчики без содержания обращений: нужны для разбора таймаутов и стоимости.
+    "error",
+    "latency_ms",
+    "turn_ms",
+    "prompt_tokens",
+    "completion_tokens",
+    "cost_rub",
     "reason",
     "error",
 )
@@ -223,9 +230,9 @@ async def _on_database(
 
 
 async def run_cases(
-    cases: list[Case], now: datetime, llm: LLM | None, *, cache: Path | None = None
+    cases: list[Case], now: datetime, llm: LLM | None, *, cache: Path | None = None, jobs_limit: int = 4
 ) -> list[dict[str, Any]]:
-    jobs = asyncio.Semaphore(4)
+    jobs = asyncio.Semaphore(jobs_limit)
     fixtures = FixtureCache(cache)
 
     async def run(case: Case) -> dict[str, Any]:
@@ -296,12 +303,12 @@ def make_result(rows: list[dict[str, Any]], model: str, now: datetime, quiet: bo
 
 
 async def _run(
-    cases: list[Case], now: datetime, model: str, auth: str, folder: str, cache: Path
+    cases: list[Case], now: datetime, model: str, auth: str, folder: str, cache: Path, jobs: int = 4
 ) -> list[dict[str, Any]]:
     async with httpx.AsyncClient() as http:
         # Резерв выключен, иначе сравнение измеряло бы смесь моделей.
         llm = LLM(auth=auth, folder_id=folder, model=model, http=http) if auth and folder else None
-        return await run_cases(cases, now, llm, cache=cache)
+        return await run_cases(cases, now, llm, cache=cache, jobs_limit=jobs)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -312,6 +319,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path)
     parser.add_argument("--cache", type=Path, default=DEFAULT_CACHE)
     parser.add_argument("--quiet", action="store_true")
+    parser.add_argument("--jobs", type=int, default=4, help="сколько кейсов одновременно")
     parser.add_argument(
         "--now", help="ISO 8601, без смещения – МСК; по умолчанию ближайший вторник 10:00 МСК"
     )
@@ -331,7 +339,7 @@ def main(argv: list[str] | None = None) -> int:
         settings = get_settings()
         model = args.model or settings.llm_model
         rows = asyncio.run(
-            _run(cases, now, model, settings.yandex_auth(), settings.yandex_folder_id, args.cache)
+            _run(cases, now, model, settings.yandex_auth(), settings.yandex_folder_id, args.cache, args.jobs)
         )
         result = make_result(rows, model, now, args.quiet)
         if args.out:
