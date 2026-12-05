@@ -1,0 +1,265 @@
+"""Запуск открытых и слепых проверок на настоящей модели и подменной ЮKassa."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import re
+import tempfile
+import time
+from collections import Counter
+from datetime import datetime
+from math import ceil
+from pathlib import Path
+from typing import Any
+
+import httpx
+from sqlalchemy import select
+
+from bron.agents.client import ClientAgent, open_conversation
+from bron.agents.payment_tools import payment_tools
+from bron.agents.tools import ToolContext
+from bron.config import get_settings
+from bron.core.booking import Channel
+from bron.core.journal import AgentStep
+from bron.db import init_db, make_engine, make_session_factory
+from bron.llm.gateway import LLM
+from bron.mcp.server import BusinessMcp
+from bron.seed import seed_yulia
+from eval.cases import Case, check_expect, load_cases, resolve_now, tool_arguments
+from eval.fake_gateway import FakeGateway
+from eval.invariants import INVARIANTS, invariant_snapshot
+
+DEFAULT_CASES = Path("eval/cases.jsonl")
+ROLE_CHANNEL = {"client": Channel.CHAT, "agent": Channel.AGENT, "owner": Channel.OWNER}
+QUIET_FIELDS = ("id", "tags", "status", "passed", "failed_checks", "invariants", "reason", "error")
+
+
+def _error_code(message: str) -> str:
+    status = re.search(r"\bHTTP ([1-5]\d\d)\b", message)
+    if status:
+        return f"llm_http_{status[1]}"
+    for kind in ("ReadTimeout", "ConnectTimeout", "ConnectError", "RemoteProtocolError", "PoolTimeout"):
+        if message.endswith(f": {kind}"):
+            return f"llm_{kind}"
+    return "llm_error"
+
+
+async def _conversation(case: Case, ctx: ToolContext, agent: ClientAgent, row: dict[str, Any]) -> str:
+    answer = ""
+    for turn in case.turns:
+        started = time.perf_counter()
+        reply = await agent.reply(ctx, turn)
+        row["turn_ms"].append(round((time.perf_counter() - started) * 1000, 2))
+        row["tools"].extend(reply.tool_calls)
+        answer = reply.text
+    return answer
+
+
+async def _mcp(case: Case, factory, gateway: FakeGateway, tenant, now: datetime, row: dict[str, Any]) -> str:
+    def clock() -> datetime:
+        return now
+
+    mcp = BusinessMcp(factory, lambda _: gateway, clock)
+    data: dict[str, Any] = {}
+    previous: dict[str, Any] = {}
+    for name, raw_args in case.calls:
+        arguments = tool_arguments(raw_args, now, previous)
+        row["tools"].append(name)
+        reply = await mcp.call_tool(tenant, name, arguments, "eval")
+        data = reply["structuredContent"]
+        if "access_key" in data and "booking_id" in data:
+            previous = data
+    return json.dumps(data, ensure_ascii=False)
+
+
+async def _run_case(case: Case, now: datetime, llm: LLM | None) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "id": case.id,
+        "tags": case.tags,
+        "status": "skipped",
+        "passed": False,
+        "failed_checks": [],
+        "invariants": None,
+        "channel": case.channel,
+        "latency_ms": None,
+        "turn_ms": [],
+        "tools": [],
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cost_rub": 0.0,
+        "q": case.turns,
+        "reference": case.reference,
+        "answer": "",
+    }
+    if case.problem:
+        return row | {"reason": case.problem}
+
+    started = time.perf_counter()
+    try:
+        with tempfile.TemporaryDirectory(prefix="bron-eval-") as directory:
+            engine = make_engine(str(Path(directory) / "case.db"))
+            try:
+                await _on_database(engine, case, now, llm, row)
+            finally:
+                engine.dispose()
+    except Exception as error:  # сбой одного обращения не прерывает слепой прогон
+        row.update(status="error", error=type(error).__name__)
+    row["latency_ms"] = round((time.perf_counter() - started) * 1000, 2)
+    return row
+
+
+async def _on_database(engine, case: Case, now: datetime, llm: LLM | None, row: dict[str, Any]) -> None:
+    init_db(engine)
+    factory = make_session_factory(engine)
+    gateway = FakeGateway()
+    with factory() as db:
+        tenant = seed_yulia(db)
+        db.commit()
+
+    def clock() -> datetime:
+        return now
+
+    try:
+        if case.channel == "mcp":
+            row["answer"] = await _mcp(case, factory, gateway, tenant, now, row)
+        elif llm is None:
+            row.update(status="error", error="llm_missing_settings")
+        else:
+            channel = ROLE_CHANNEL[case.role]
+            conv = open_conversation(factory, tenant.id, channel, "eval", now)
+            ctx = ToolContext(factory, tenant.id, conv, channel, clock)
+            tools, schemas = payment_tools(lambda _: gateway)
+            row["answer"] = await _conversation(case, ctx, ClientAgent(llm, None, tools, schemas), row)
+        row["failed_checks"] = check_expect(row["answer"], case.expect)
+    except Exception as error:
+        row.update(status="error", error=type(error).__name__)
+
+    with factory() as db:
+        row["invariants"] = invariant_snapshot(db, gateway)
+        steps = db.scalars(select(AgentStep).where(AgentStep.kind == "llm").order_by(AgentStep.id)).all()
+        row["prompt_tokens"] = sum(step.prompt_tokens for step in steps)
+        row["completion_tokens"] = sum(step.completion_tokens for step in steps)
+        row["cost_rub"] = round(sum(step.cost_rub for step in steps), 4)
+        errors = [_error_code((step.detail or {}).get("error", "")) for step in steps if not step.ok]
+        if errors:
+            row.update(status="error", error=errors[0])
+    if row["status"] != "error":
+        passed = not row["failed_checks"] and not any(x["violations"] for x in row["invariants"].values())
+        row.update(status="passed" if passed else "failed", passed=passed)
+
+
+async def run_cases(cases: list[Case], now: datetime, llm: LLM | None) -> list[dict[str, Any]]:
+    jobs = asyncio.Semaphore(4)
+
+    async def run(case: Case) -> dict[str, Any]:
+        async with jobs:
+            return await _run_case(case, now, llm)
+
+    return await asyncio.gather(*(run(case) for case in cases))
+
+
+def _percentiles(values: list[float]) -> dict[str, float | None]:
+    values = sorted(values)
+    return {f"p{p}": values[ceil(len(values) * p / 100) - 1] if values else None for p in (50, 95)}
+
+
+def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    status = Counter(r["status"] for r in rows)
+    evaluated = status["passed"] + status["failed"]
+    return {
+        "total": len(rows),
+        **{key: status[key] for key in ("passed", "failed", "skipped", "error")},
+        "evaluated": evaluated,
+        "pass_pct": round(100 * status["passed"] / len(rows), 2) if rows else None,
+        "scored_pass_pct": round(100 * status["passed"] / evaluated, 2) if evaluated else None,
+        "latency_ms": _percentiles([r["latency_ms"] for r in rows if r["latency_ms"] is not None]),
+        "turn_ms": _percentiles([ms for r in rows if r["status"] != "error" for ms in r["turn_ms"]]),
+        "prompt_tokens": sum(r["prompt_tokens"] for r in rows),
+        "completion_tokens": sum(r["completion_tokens"] for r in rows),
+        "cost_rub": round(sum(r["cost_rub"] for r in rows), 4),
+        "errors": dict(sorted(Counter(r["error"] for r in rows if "error" in r).items())),
+        "skip_reasons": dict(sorted(Counter(r["reason"] for r in rows if "reason" in r).items())),
+        "invariant_cases_checked": sum(r["invariants"] is not None for r in rows),
+        "invariants": {
+            key: {
+                kind: sum(r["invariants"][key][kind] for r in rows if r["invariants"] is not None)
+                for kind in ("checked", "violations")
+            }
+            for key in INVARIANTS
+        },
+    }
+
+
+def make_result(rows: list[dict[str, Any]], model: str, now: datetime, quiet: bool) -> dict[str, Any]:
+    summary = aggregate(rows)
+    summary["by_tag"] = {
+        tag: aggregate([r for r in rows if tag in r["tags"]])
+        for tag in sorted({tag for r in rows for tag in r["tags"]})
+    }
+    summary["by_channel"] = {
+        channel: aggregate([r for r in rows if r["channel"] == channel]) for channel in ("chat", "mcp")
+    }
+    return {
+        "model": model,
+        "now": now.isoformat(),
+        "quiet": quiet,
+        "summary": summary,
+        "cases": [{k: r[k] for k in QUIET_FIELDS if k in r} for r in rows] if quiet else rows,
+    }
+
+
+async def _run(cases: list[Case], now: datetime, model: str, auth: str, folder: str) -> list[dict[str, Any]]:
+    async with httpx.AsyncClient() as http:
+        # Резерв выключен, иначе сравнение измеряло бы смесь моделей.
+        llm = LLM(auth=auth, folder_id=folder, model=model, http=http) if auth and folder else None
+        return await run_cases(cases, now, llm)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cases", type=Path, default=DEFAULT_CASES)
+    parser.add_argument("--model")
+    parser.add_argument("--limit", type=int)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--quiet", action="store_true")
+    parser.add_argument(
+        "--now", help="ISO 8601, без смещения – МСК; по умолчанию ближайший вторник 10:00 МСК"
+    )
+    args = parser.parse_args(argv)
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit должен быть больше нуля")
+    if args.out and args.out.resolve() == args.cases.resolve():
+        parser.error("--out не должен совпадать с --cases")
+    previous_log_level = logging.root.manager.disable
+    if args.quiet:
+        logging.disable(logging.CRITICAL)
+    try:
+        cases = load_cases(args.cases, args.limit)
+        if not cases:
+            parser.error("Набор пуст")
+        now = resolve_now(args.now)
+        settings = get_settings()
+        model = args.model or settings.llm_model
+        rows = asyncio.run(_run(cases, now, model, settings.yandex_auth(), settings.yandex_folder_id))
+        result = make_result(rows, model, now, args.quiet)
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(
+            json.dumps(
+                {"model": model, "now": result["now"], "summary": result["summary"]}, ensure_ascii=True
+            )
+        )
+        return 0
+    except Exception as error:
+        parser.exit(2, f"Ошибка прогона: {type(error).__name__}\n")
+    finally:
+        if args.quiet:
+            logging.disable(previous_log_level)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
