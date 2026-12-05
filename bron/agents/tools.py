@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -24,11 +24,13 @@ from bron.core.booking import (
     available_slots,
     cancel_hold,
     hold_slot,
+    reschedule,
 )
 from bron.core.journal import Conversation, OwnerTask, OwnerTaskKind
 from bron.core.models import Client, Service, Tenant
 from bron.core.pricing import prepay_amount
 from bron.core.timeutil import from_db, to_db
+from bron.core.waitlist import join_waitlist as enqueue
 
 WEEKDAYS = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
 WEEKDAYS_FULL = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"]
@@ -81,7 +83,7 @@ class ToolContext:
     conversation_id: int
     channel: Channel
     now: Callable[[], datetime]
-    # Дополнительные инструменты (оплата, очередь) регистрируются снаружи.
+    # Дополнительные инструменты оплаты регистрируются снаружи.
     extra: dict[str, Callable[[ToolContext, dict[str, Any]], Awaitable[dict[str, Any]]]] = field(
         default_factory=dict
     )
@@ -96,9 +98,16 @@ def _tenant(s: Session, ctx: ToolContext) -> Tenant:
 
 def _conv(s: Session, ctx: ToolContext) -> Conversation:
     c = s.get(Conversation, ctx.conversation_id)
-    if c is None:
+    if c is None or c.tenant_id != ctx.tenant_id:
         raise BookingError("no_conversation", "Диалог не найден")
     return c
+
+
+def _current_booking(s: Session, conv: Conversation) -> Booking | None:
+    b = s.get(Booking, conv.booking_id) if conv.booking_id else None
+    if b is None or b.client_id != conv.client_id or b.tenant_id != conv.tenant_id:
+        return None
+    return b
 
 
 def service_info(svc: Service) -> dict[str, Any]:
@@ -153,9 +162,36 @@ async def get_slots(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         d_to = min(max(d_to, d_from), d_from + timedelta(days=14))
         after = args.get("after") or "00:00"
         before = args.get("before") or "23:59"
-        slots = available_slots(s, t, svc, d_from, d_to, now)
+        current = None
+        if args.get("for_reschedule"):
+            conv = s.get(Conversation, ctx.conversation_id)
+            if conv is not None and conv.tenant_id == t.id:
+                current = _current_booking(s, conv)
+            if (
+                current is None
+                or current.service_id != svc.id
+                or current.status not in (BookingStatus.HOLD, BookingStatus.PAID)
+                or (
+                    current.status is BookingStatus.HOLD
+                    and (current.hold_expires_at is None or current.hold_expires_at <= to_db(now))
+                )
+            ):
+                return {"error": "Для переноса нужна действующая бронь на эту услугу"}
+        duration = (current.end_at - current.start_at) // timedelta(minutes=1) if current else None
+        slots = available_slots(
+            s,
+            t,
+            svc,
+            d_from,
+            d_to,
+            now,
+            exclude_booking=current.id if current else None,
+            duration_min=duration,
+        )
         out = []
         for x in slots:
+            if current and x.staff_id != current.staff_id:
+                continue
             hm = x.start.astimezone(ZoneInfo(t.timezone)).strftime("%H:%M")
             if after <= hm <= before:
                 out.append(
@@ -218,6 +254,7 @@ def booking_info(b: Booking, tz: str) -> dict[str, Any]:
     info = {
         "booking_id": b.id,
         "service": b.service.name,
+        "service_id": b.service_id,
         "start": local_iso(from_db(b.start_at), tz),
         "label": local_label(from_db(b.start_at), tz),
         "status": b.status.value,
@@ -230,6 +267,22 @@ def booking_info(b: Booking, tz: str) -> dict[str, Any]:
     return info
 
 
+def _booking_error(e: BookingError, tz: str) -> dict[str, Any]:
+    return {
+        "error": e.message,
+        "code": e.code,
+        "until": e.until,
+        "alternatives": [{"start": local_iso(a, tz), "label": local_label(a, tz)} for a in e.alternatives],
+    }
+
+
+def _parse_start(value: Any, tz: str) -> datetime:
+    start = datetime.fromisoformat(str(value))
+    if start.tzinfo is not None or "T" not in str(value):
+        raise ValueError("Время в формате YYYY-MM-DDTHH:MM, местное")
+    return start.replace(tzinfo=ZoneInfo(tz))
+
+
 async def hold(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     with ctx.factory() as s:
         t = _tenant(s, ctx)
@@ -240,39 +293,90 @@ async def hold(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         svc = s.get(Service, int(args.get("service_id") or 0))
         if svc is None or svc.tenant_id != t.id or client is None:
             return {"error": "Нет такой услуги"}
-        if conv.booking_id:
-            current = s.get(Booking, conv.booking_id)
-            if current and current.status is BookingStatus.HOLD:
-                cancel_hold(s, current, ctx.now())
-                s.commit()
         try:
-            start = datetime.fromisoformat(str(args.get("start"))).replace(tzinfo=ZoneInfo(t.timezone))
+            start = _parse_start(args.get("start"), t.timezone)
         except ValueError:
             return {"error": "Время в формате YYYY-MM-DDTHH:MM, местное"}
+        now = ctx.now()
         try:
-            b = hold_slot(
-                s, tenant=t, service=svc, client=client, start=start, channel=ctx.channel, now=ctx.now()
-            )
+            current = _current_booking(s, conv)
+            if current and current.status is BookingStatus.HOLD:
+                if (
+                    current.service_id == svc.id
+                    and current.interval.start == start
+                    and (current.hold_expires_at and current.hold_expires_at > to_db(now))
+                ):
+                    return {"ok": True, **booking_info(current, t.timezone)}
+                cancel_hold(s, current, now)
+            b = hold_slot(s, tenant=t, service=svc, client=client, start=start, channel=ctx.channel, now=now)
         except BookingError as e:
-            return {
-                "error": e.message,
-                "code": e.code,
-                "alternatives": [
-                    {"start": local_iso(a, t.timezone), "label": local_label(a, t.timezone)}
-                    for a in e.alternatives
-                ],
-            }
+            return _booking_error(e, t.timezone)
         conv = _conv(s, ctx)
         conv.booking_id = b.id
         s.commit()
         return {"ok": True, **booking_info(b, t.timezone)}
 
 
+async def join_waitlist(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    with ctx.factory() as s:
+        t = _tenant(s, ctx)
+        conv = _conv(s, ctx)
+        client = s.get(Client, conv.client_id) if conv.client_id else None
+        if client is None:
+            return {"error": "Сначала узнайте телефон или email клиента и вызовите set_contact"}
+        svc = s.get(Service, int(args.get("service_id") or 0))
+        if svc is None or svc.tenant_id != t.id:
+            return {"error": "Нет такой услуги"}
+        try:
+            day = date.fromisoformat(str(args.get("date")))
+            time_from = time.fromisoformat(str(args["time_from"])) if args.get("time_from") else None
+            time_to = time.fromisoformat(str(args["time_to"])) if args.get("time_to") else None
+        except ValueError:
+            return {"error": "Дата в формате YYYY-MM-DD, время в формате HH:MM"}
+        try:
+            entry = enqueue(
+                s,
+                t,
+                svc,
+                client,
+                day,
+                ctx.now(),
+                time_from=time_from,
+                time_to=time_to,
+                conversation_id=conv.id,
+            )
+        except BookingError as e:
+            return _booking_error(e, t.timezone)
+        return {"ok": True, "status": entry.status.value, "service": svc.name, "date": entry.date.isoformat()}
+
+
+async def reschedule_booking(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    with ctx.factory() as s:
+        t = _tenant(s, ctx)
+        b = _current_booking(s, _conv(s, ctx))
+        if b is None:
+            return {"error": "Нет действующей брони для переноса"}
+        try:
+            start = _parse_start(args.get("start"), t.timezone)
+        except ValueError:
+            return {"error": "Время в формате YYYY-MM-DDTHH:MM, местное"}
+        try:
+            b = reschedule(s, b, start, ctx.now())
+        except BookingError as e:
+            return _booking_error(e, t.timezone)
+        note = (
+            "Предоплата зачтена, повторно платить не нужно"
+            if b.status is BookingStatus.PAID
+            else ("Срок удержания и сумма предоплаты не изменились")
+        )
+        return {"ok": True, **booking_info(b, t.timezone), "note": note}
+
+
 async def booking_status(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     with ctx.factory() as s:
         t = _tenant(s, ctx)
         conv = _conv(s, ctx)
-        b = s.get(Booking, conv.booking_id) if conv.booking_id else None
+        b = _current_booking(s, conv)
         if b is None:
             return {"booking": None}
         return {"booking": booking_info(b, t.timezone)}
@@ -282,7 +386,7 @@ async def cancel(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
     with ctx.factory() as s:
         t = _tenant(s, ctx)
         conv = _conv(s, ctx)
-        b = s.get(Booking, conv.booking_id) if conv.booking_id else None
+        b = _current_booking(s, conv)
         if b is None:
             return {"error": "Активной брони нет"}
         try:
@@ -358,6 +462,10 @@ BASE_SCHEMAS = [
             "date_to": {"type": "string", "description": "YYYY-MM-DD, не дальше 14 дней от date_from"},
             "after": {"type": "string", "description": "HH:MM, если клиент просит не раньше"},
             "before": {"type": "string", "description": "HH:MM, если клиент просит не позже"},
+            "for_reschedule": {
+                "type": "boolean",
+                "description": "true при подборе нового времени для текущей брони",
+            },
         },
         ["service_id", "date_from"],
     ),
@@ -376,6 +484,23 @@ BASE_SCHEMAS = [
         ["service_id", "start"],
     ),
     fn("get_booking_status", "Текущая бронь клиента: услуга, время, статус, предоплата.", {}),
+    fn(
+        "join_waitlist",
+        "Добавить клиента в очередь на день, только с его согласия. Сначала сохраните контакт через set_contact.",
+        {
+            "service_id": {"type": "integer"},
+            "date": {"type": "string", "description": "YYYY-MM-DD, местная дата"},
+            "time_from": {"type": "string", "description": "HH:MM, не раньше этого времени"},
+            "time_to": {"type": "string", "description": "HH:MM, услуга должна закончиться не позже"},
+        },
+        ["service_id", "date"],
+    ),
+    fn(
+        "reschedule_booking",
+        "Перенести текущую бронь на согласованное время, без новой брони и платежа. Услуга не меняется.",
+        {"start": {"type": "string", "description": "YYYY-MM-DDTHH:MM из get_slots с for_reschedule=true"}},
+        ["start"],
+    ),
     fn("cancel_booking", "Отменить бронь клиента по его просьбе.", {}),
     fn(
         "handoff_to_owner",
@@ -391,6 +516,8 @@ BASE_TOOLS: dict[str, Callable[[ToolContext, dict[str, Any]], Awaitable[dict[str
     "set_contact": set_contact,
     "hold_slot": hold,
     "get_booking_status": booking_status,
+    "join_waitlist": join_waitlist,
+    "reschedule_booking": reschedule_booking,
     "cancel_booking": cancel,
     "handoff_to_owner": handoff,
 }
