@@ -20,13 +20,21 @@ class Settings(BaseSettings):
     yookassa_mcp_url: str = "https://mcp.yookassa.ru/hackathon"
     yookassa_mcp_token: SecretStr = SecretStr("")
 
-    # Yandex AI Studio, OpenAI-совместимый API.
+    # Yandex AI Studio, OpenAI-совместимый API. Ключ сервисного аккаунта или IAM-токен.
     yandex_api_key: SecretStr = SecretStr("")
+    yandex_iam_token: SecretStr = SecretStr("")
     yandex_folder_id: str = ""
     llm_model: str = "deepseek-v4.1-flash/latest"
     llm_fallback_model: str = "glm-5.4/latest"
 
     telegram_bot_token: SecretStr = SecretStr("")
+
+    def yandex_auth(self) -> str:
+        if self.yandex_api_key.get_secret_value():
+            return f"Api-Key {self.yandex_api_key.get_secret_value()}"
+        if self.yandex_iam_token.get_secret_value():
+            return f"Bearer {self.yandex_iam_token.get_secret_value()}"
+        return ""
 
 
 @lru_cache
