@@ -70,6 +70,8 @@ def test_initialize_and_tools_list(mcp: Mcp) -> None:
         "hold_slot",
         "get_payment_link",
         "get_booking_status",
+        "reschedule_booking",
+        "join_waitlist",
         "cancel_booking",
     ]
 
@@ -182,3 +184,47 @@ def test_calls_are_journaled_without_secrets(mcp: Mcp) -> None:
         assert [x.name for x in steps] == ["hold_slot", "get_booking_status"]
         dump = str([x.detail for x in steps])
         assert held["access_key"] not in dump and "89160003333" not in dump
+
+
+def test_reschedule_keeps_booking_and_frees_old_slot(mcp: Mcp) -> None:
+    held = mcp.tool("hold_slot", service_id=1, start="2026-12-20T12:00", name="Е", phone="89160008800")[
+        "structuredContent"
+    ]
+    ref = {"booking_id": held["booking_id"], "access_key": held["access_key"]}
+    moved = mcp.tool("reschedule_booking", **ref, start="2026-12-20T16:00")
+    assert not moved["isError"], moved
+    data = moved["structuredContent"]
+    assert data["booking_id"] == held["booking_id"] and data["start"] == "2026-12-20T16:00"
+    assert data["prepay"] == held["prepay"]
+    other = mcp.tool("hold_slot", service_id=1, start="2026-12-20T12:00", name="Ж", phone="89160008801")
+    assert not other["isError"]
+    wrong = mcp.tool(
+        "reschedule_booking", booking_id=held["booking_id"], access_key="x", start="2026-12-20T18:00"
+    )
+    assert wrong["isError"]
+
+
+def test_waitlist_gets_freed_slot(mcp: Mcp) -> None:
+    first = mcp.tool("hold_slot", service_id=1, start="2026-12-20T12:00", name="А", phone="89160007700")[
+        "structuredContent"
+    ]
+    queued = mcp.tool(
+        "join_waitlist",
+        service_id=1,
+        date="2026-12-20",
+        time_from="11:00",
+        time_to="14:00",
+        name="Б",
+        phone="89160007701",
+    )
+    assert not queued["isError"] and queued["structuredContent"]["status"] == "waiting", queued
+    again = mcp.tool("join_waitlist", service_id=1, date="2026-12-20", name="Б", phone="89160007701")
+    assert not again["isError"]  # повторная заявка не дублируется
+    with mcp.app.state.services.factory() as s:
+        from bron.core.waitlist import WaitlistEntry
+
+        assert s.query(WaitlistEntry).count() == 1
+    mcp.tool("cancel_booking", booking_id=first["booking_id"], access_key=first["access_key"])
+    with mcp.app.state.services.factory() as s:
+        holds = s.scalars(select(Booking).where(Booking.status == BookingStatus.HOLD)).all()
+        assert len(holds) == 1 and holds[0].client.phone == "79160007701"

@@ -109,6 +109,40 @@ TOOLS: list[dict[str, Any]] = [
         "annotations": {"readOnlyHint": True},
     },
     {
+        "name": "reschedule_booking",
+        "title": "Перенести бронь",
+        "description": (
+            "Перенос брони на другое время той же услуги. Номер брони, платеж и предоплата сохраняются, "
+            "оплаченная предоплата зачитывается. Новое окно – из get_slots."
+        ),
+        "inputSchema": _schema(
+            {**BOOKING_REF, "start": {"type": "string", "description": "YYYY-MM-DDTHH:MM, местное время"}},
+            ["booking_id", "access_key", "start"],
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
+    },
+    {
+        "name": "join_waitlist",
+        "title": "Встать в очередь",
+        "description": (
+            "Очередь на услугу и дату, когда подходящих окон нет. Если окно освободится, бизнес поставит "
+            "бронь на этот контакт и сообщит срок оплаты; ссылку дает get_payment_link."
+        ),
+        "inputSchema": _schema(
+            {
+                "service_id": {"type": "integer"},
+                "date": {"type": "string", "description": "YYYY-MM-DD"},
+                "time_from": {"type": "string", "description": "HH:MM, не раньше"},
+                "time_to": {"type": "string", "description": "HH:MM, не позже"},
+                "name": {"type": "string"},
+                "phone": {"type": "string"},
+                "email": {"type": "string"},
+            },
+            ["service_id", "date", "name"],
+        ),
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
+    },
+    {
         "name": "cancel_booking",
         "title": "Отменить бронь",
         "description": "Отмена брони. Неоплаченная освобождает окно сразу, по оплаченной решение о возврате принимает владелец.",
@@ -142,6 +176,8 @@ class BusinessMcp:
             "get_slots": agent_tools.get_slots,
             "get_booking_status": agent_tools.booking_status,
             "cancel_booking": agent_tools.cancel,
+            "reschedule_booking": agent_tools.reschedule_booking,
+            "join_waitlist": agent_tools.join_waitlist,
             "get_payment_link": pay["get_payment_link"],
         }
 
@@ -206,6 +242,13 @@ class BusinessMcp:
         try:
             if name == "hold_slot":
                 data = await self._hold(tenant, args, session_id)
+            elif name == "join_waitlist":
+                conv_id, contact = await self._contact_conversation(tenant, args, session_id)
+                data = (
+                    contact
+                    if "error" in contact
+                    else await self.handlers[name](self._ctx(tenant, conv_id), args)
+                )
             elif name in ("find_services", "get_slots"):
                 data = await self.handlers[name](self._ctx(tenant, 0), args)
             else:
@@ -223,7 +266,10 @@ class BusinessMcp:
             "isError": is_error,
         }
 
-    async def _hold(self, tenant: Tenant, args: dict[str, Any], session_id: str | None) -> dict[str, Any]:
+    async def _contact_conversation(
+        self, tenant: Tenant, args: dict[str, Any], session_id: str | None
+    ) -> tuple[int, dict[str, Any]]:
+        """Диалог от имени помощника покупателя с контактом его человека."""
         now = self.now()
         with self.factory() as s:
             conv = Conversation(
@@ -239,8 +285,13 @@ class BusinessMcp:
             conv_id = conv.id
         ctx = self._ctx(tenant, conv_id)
         contact = await agent_tools.set_contact(ctx, {k: args.get(k) for k in ("name", "phone", "email")})
+        return conv_id, contact
+
+    async def _hold(self, tenant: Tenant, args: dict[str, Any], session_id: str | None) -> dict[str, Any]:
+        conv_id, contact = await self._contact_conversation(tenant, args, session_id)
         if "error" in contact:
             return contact
+        ctx = self._ctx(tenant, conv_id)
         with self.factory() as s:
             conv = s.get(Conversation, conv_id)
             active = s.scalars(
