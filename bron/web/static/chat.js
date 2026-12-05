@@ -61,7 +61,9 @@
     const badge = $("b-status");
     badge.textContent = label;
     badge.className = `badge ${cls}`;
-    $("b-money").textContent = `Предоплата ${b.prepay}, на месте ${b.pay_on_site}`;
+    $("b-money").textContent = /^0\D/.test(b.pay_on_site)
+      ? `Оплата ${b.prepay} при записи, на месте ничего не доплачивать`
+      : `Предоплата ${b.prepay}, на месте ${b.pay_on_site}`;
     const hold = $("b-hold");
     hold.hidden = !(b.status === "hold" && b.hold_until);
     hold.textContent = hold.hidden ? "" : `Окно держим до ${b.hold_until}, без оплаты бронь снимется`;
@@ -77,16 +79,21 @@
 
   let lastStatus = null;
   let restored = false;
+  let shown = 0;
   async function refresh() {
+    if (busy) return;
     try {
       const r = await fetch(`/api/t/${slug}/booking?session=${encodeURIComponent(sid)}`);
       const data = await r.json();
       const b = data.booking;
       if (!restored) {
-        restored = true;
         for (const m of data.history || []) add(m.text, m.role === "user" ? "me" : "bot");
+        shown = (data.history || []).length;
+        restored = true;
       }
-      if (b && lastStatus === "hold" && b.status === "paid") add(`Оплата получена. Ждем вас: ${b.label}.`, "bot");
+      const fresh = (data.history || []).slice(shown);
+      if (restored) for (const m of fresh) add(m.text, m.role === "user" ? "me" : "bot");
+      shown = (data.history || []).length;
       if (b && lastStatus === "hold" && b.status === "expired") add("Время брони вышло, окно освободилось. Напишите – подберу новое.", "bot");
       lastStatus = b ? b.status : null;
       showBooking(b);
@@ -109,6 +116,7 @@
       const data = await r.json();
       typing.remove();
       add(data.reply, "bot");
+      shown = data.history_len;
       lastStatus = data.booking ? data.booking.status : lastStatus;
       showBooking(data.booking);
     } catch (e) {

@@ -65,6 +65,15 @@ def booking_state(services: Services, tenant: Tenant, conv_id: int) -> dict[str,
         return info
 
 
+def visible_history(conv: Conversation | None) -> list[dict[str, str]]:
+    """Реплики клиента и администратора без служебных сообщений инструментов."""
+    return [
+        {"role": m["role"], "text": m["content"]}
+        for m in (conv.messages if conv else [])
+        if m.get("role") in ("user", "assistant") and m.get("content")
+    ]
+
+
 @router.get("/", include_in_schema=False)
 def index() -> RedirectResponse:
     return RedirectResponse("/t/yulia")
@@ -102,7 +111,10 @@ async def chat(request: Request, slug: str, body: ChatIn) -> dict[str, Any]:
         factory=services.factory, tenant_id=t.id, conversation_id=conv_id, channel=Channel.CHAT, now=utcnow
     )
     reply = await agent_of(services).reply(ctx, body.text)
-    return {"reply": reply.text, "booking": booking_state(services, t, conv_id)}
+    with services.factory() as s:
+        conv = s.get(Conversation, conv_id)
+        history_len = len(visible_history(conv))
+    return {"reply": reply.text, "booking": booking_state(services, t, conv_id), "history_len": history_len}
 
 
 @router.get("/api/t/{slug}/booking")
@@ -118,11 +130,7 @@ def booking(request: Request, slug: str, session: str) -> dict[str, Any]:
             )
         ).first()
         conv_id = conv.id if conv else None
-        history = [
-            {"role": m["role"], "text": m["content"]}
-            for m in (conv.messages if conv else [])
-            if m.get("role") in ("user", "assistant") and m.get("content")
-        ]
+        history = visible_history(conv)
     return {"booking": booking_state(services, t, conv_id) if conv_id else None, "history": history}
 
 

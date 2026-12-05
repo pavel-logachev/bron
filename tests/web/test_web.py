@@ -34,7 +34,7 @@ def test_chat_roundtrip_with_scripted_agent(client, monkeypatch) -> None:
     monkeypatch.setattr(routes, "agent_of", lambda services: ClientAgent(llm, None))
     r = c.post("/api/t/yulia/chat", json={"session": "s" * 16, "text": "сколько стоит 2D?"})
     assert r.status_code == 200
-    assert r.json() == {"reply": "2D стоит 3 500 ₽", "booking": None}
+    assert r.json() == {"reply": "2D стоит 3 500 ₽", "booking": None, "history_len": 2}
     state = c.get("/api/t/yulia/booking", params={"session": "s" * 16}).json()
     assert state["booking"] is None
     assert state["history"] == [
