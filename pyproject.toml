@@ -10,6 +10,8 @@ dependencies = [
     "uvicorn[standard]>=0.32",
     "httpx>=0.28",
     "pydantic-settings>=2.6",
+    "sqlalchemy>=2.0.36",
+    "tzdata>=2024.2",
 ]
 
 [dependency-groups]
@@ -35,7 +37,7 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "S", "ASYNC"]
-ignore = ["RUF001", "RUF002", "RUF003"]
+ignore = ["RUF001", "RUF002", "RUF003", "E501"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "S105", "S106"]
