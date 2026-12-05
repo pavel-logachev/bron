@@ -69,7 +69,8 @@ def test_second_hold_on_same_slot_is_refused_with_alternatives(s, studio) -> Non
             now=NOW,
         )
     assert e.value.code == "slot_taken"
-    assert e.value.alternatives and at(14) not in e.value.alternatives
+    assert e.value.until == "12:15" and e.value.message == "Это окно занято до 12:15"
+    assert e.value.alternatives == [at(11, 30), at(16, 30), at(11)]
 
 
 def test_overlap_of_different_length_is_refused(s, studio) -> None:

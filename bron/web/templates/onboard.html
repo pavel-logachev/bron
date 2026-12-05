@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Подключить бизнес – Бронь</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/onboard.css">
+</head>
+<body>
+  <div class="page ob">
+    <header class="top">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">Б</div>
+        <div>
+          <h1>Подключить запись с предоплатой</h1>
+          <p class="muted">Прайс → проверка → запись с оплатой через ЮKassa</p>
+        </div>
+      </div>
+      <div class="timer" id="timer" hidden aria-live="off">0:00</div>
+    </header>
+
+    <ol class="steps" aria-label="Шаги">
+      <li class="on" data-step="1">Прайс</li>
+      <li data-step="2">Проверка</li>
+      <li data-step="3">Готово</li>
+    </ol>
+
+    <section class="card" id="step1">
+      <label class="field-label" for="price">Прайс как есть: из заметок, сайта или мессенджера</label>
+      <textarea id="price" rows="12" placeholder="Чистка ноутбука от пыли – 2500 р, около часа&#10;Замена клавиатуры – от 1200&#10;Работаем пн–сб с 10 до 21"></textarea>
+      {% if need_code %}
+      <label class="field-label" for="code">Код подключения</label>
+      <input id="code" class="input short" autocomplete="off">
+      {% endif %}
+      <div class="actions">
+        <button class="btn" id="draft" type="button">Собрать каталог</button>
+        <span class="muted" id="draft-state" aria-live="polite"></span>
+      </div>
+    </section>
+
+    <section class="card" id="step2" hidden>
+      <div class="grid2">
+        <div>
+          <label class="field-label" for="biz-name">Название</label>
+          <input id="biz-name" class="input" maxlength="200">
+        </div>
+        <div>
+          <label class="field-label" for="biz-address">Адрес</label>
+          <input id="biz-address" class="input" maxlength="300">
+        </div>
+      </div>
+
+      <div class="schedule">
+        <span class="field-label">Рабочие дни и часы</span>
+        <div class="days" id="days"></div>
+        <div class="hours">
+          <label>с <input id="w-start" class="input time" type="time" step="900"></label>
+          <label>до <input id="w-end" class="input time" type="time" step="900"></label>
+        </div>
+      </div>
+
+      <div class="notes" id="global-notes" hidden></div>
+
+      <h2 class="sub">Услуги <span class="muted" id="svc-count"></span></h2>
+      <div class="svc-list" id="svc-list"></div>
+
+      <div class="actions">
+        <button class="btn" id="create" type="button">Запустить запись</button>
+        <button class="btn ghost" id="back" type="button">Изменить прайс</button>
+        <span class="muted" id="create-state" aria-live="polite"></span>
+      </div>
+    </section>
+
+    <section class="card" id="step3" hidden>
+      <p class="done-title" id="done-title"></p>
+      <dl class="links">
+        <dt>Страница записи для клиентов</dt>
+        <dd><a id="l-page" target="_blank" rel="noopener"></a></dd>
+        <dt>MCP для ИИ-помощников покупателей</dt>
+        <dd><code id="l-mcp"></code> <button class="copy" type="button" data-copy="l-mcp">Копировать</button></dd>
+        <dt>Кабинет владельца</dt>
+        <dd><code id="l-owner"></code> <button class="copy" type="button" data-copy="l-owner">Копировать</button></dd>
+      </dl>
+      <p class="muted small">Оплаты идут в магазин ЮKassa бизнеса. На стенде хакатона все бизнесы используют выданный тестовый магазин.</p>
+      <div class="actions">
+        <a class="btn" id="open-page" target="_blank" rel="noopener">Открыть страницу записи</a>
+      </div>
+    </section>
+  </div>
+  <script src="/static/onboard.js"></script>
+</body>
+</html>
