@@ -11,7 +11,9 @@ COPY --from=uv /uv /usr/local/bin/uv
 COPY pyproject.toml uv.lock README.md LICENSE ./
 RUN uv sync --locked --no-dev --no-install-project
 COPY bron/ ./bron/
+# Запускаем установленный пакет, а не копию исходников из каталога сборки.
 RUN uv sync --locked --no-dev --no-editable \
+    && rm -rf /app/bron \
     && groupadd --gid 1000 bron \
     && useradd --uid 1000 --gid 1000 --no-create-home bron \
     && install -d -m 0700 -o bron -g bron /app/data
