@@ -288,7 +288,11 @@ def _apply_refund(
                             tenant_id=record.payment.tenant_id,
                             kind="yookassa",
                             name="refund_succeeded",
-                            detail={"booking_id": record.payment.booking_id, "amount_kop": record.amount_kop},
+                            detail={
+                                "booking_id": record.booking_id,
+                                "amount_kop": record.amount_kop,
+                                "payment_id": remote.payment_id[:8],
+                            },
                             created_at=to_db(now),
                         )
                     )

@@ -29,23 +29,12 @@ from bron.yookassa.money import parse_kopecks, rub_amount
 from bron.yookassa.receipt import Receipt, validate_receipt_amount
 
 JsonObject = dict[str, Any]
-Journal = Callable[[str, JsonObject, int, bool, str | None], None]
+Journal = Callable[[str, str | None, str | None, int | None, int, bool, str | None], None]
 SavePaymentMethod = Literal["required", "optional", "none"]
 _TIMEOUT = 15.0
 _PROTOCOL_VERSION = "2025-06-18"
 _READ_TOOLS = {"get_payment", "get_payments", "get_refund", "get_refunds", "get_receipts", "get_invoice"}
 _RECEIPT_TOOLS = {"create_payment", "create_refund", "create_invoice"}
-_PRIVATE_KEYS = {
-    "authorization",
-    "customer",
-    "contact",
-    "email",
-    "phone",
-    "password",
-    "payment_method_id",
-    "mcp-session-id",
-    "api_key",
-}
 _SESSION_ERROR = re.compile(r"\bsession\b|mcp-session-id", re.IGNORECASE)
 
 
@@ -125,25 +114,23 @@ class YooKassaMCP:
     def _redact(self, text: str) -> str:
         return text.replace(self._token.get_secret_value(), "***")
 
-    def _sanitize(self, data: Any, *, journal: bool = False) -> Any:
+    def _sanitize(self, data: Any) -> Any:
         if isinstance(data, str):
             return self._redact(data)
         if isinstance(data, (list, tuple)):
-            return [self._sanitize(value, journal=journal) for value in data]
+            return [self._sanitize(value) for value in data]
         if isinstance(data, Mapping):
-            cleaned = {}
-            for key, value in data.items():
-                safe_key = self._redact(key)
-                if journal and (key.lower() in _PRIVATE_KEYS or "token" in key.lower()):
-                    cleaned[safe_key] = (
-                        {self._redact(field): "***" for field in value}
-                        if key.lower() == "customer" and isinstance(value, Mapping)
-                        else "***"
-                    )
-                else:
-                    cleaned[safe_key] = self._sanitize(value, journal=journal)
-            return cleaned
+            return {self._redact(key): self._sanitize(value) for key, value in data.items()}
         return data
+
+    def _journal_id(self, value: Any) -> str | None:
+        if (
+            isinstance(value, str)
+            and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", value)
+            and self._token.get_secret_value() not in value
+        ):
+            return value
+        return None
 
     async def _rpc(
         self,
@@ -273,7 +260,9 @@ class YooKassaMCP:
         """Вызывает инструмент и извлекает данные из результата MCP."""
         return await self._invoke(name, dict(args), lambda data: data)
 
-    async def _invoke[T](self, name: str, args: JsonObject, decode: Callable[[Any], T]) -> T:
+    async def _invoke[T](
+        self, name: str, args: JsonObject, decode: Callable[[Any], T], *, booking_id: int | None = None
+    ) -> T:
         if name in _RECEIPT_TOOLS:
             _validate_write(args)
         read = name in _READ_TOOLS
@@ -282,6 +271,7 @@ class YooKassaMCP:
             started = perf_counter()
             error_code: str | None = "interrupted"
             session = None
+            result = None
             try:
                 session = await self._get_session()
                 data, _ = await self._rpc("tools/call", {"name": name, "arguments": args}, session)
@@ -303,9 +293,22 @@ class YooKassaMCP:
                 if self._journal is not None:
                     # Сбой журнала не должен маскировать результат уже отправленной записи.
                     with suppress(Exception):
+                        # Для возврата связываем строку с исходным платежом, а не с id возврата.
+                        fields = result if error_code is None and isinstance(result, dict) else {}
+                        payment_id, refund_id = None, None
+                        if name == "get_payment":
+                            payment_id = args.get("id")
+                        elif name == "create_payment":
+                            payment_id = fields.get("id")
+                        elif name in ("create_refund", "get_refund"):
+                            payment_id = fields.get("payment_id") or args.get("payment_id")
+                            if name == "get_refund":
+                                refund_id = args.get("id")
                         self._journal(
                             self._redact(name),
-                            self._sanitize(args, journal=True),
+                            self._journal_id(payment_id),
+                            self._journal_id(refund_id),
+                            booking_id,
                             round((perf_counter() - started) * 1000),
                             error_code is None,
                             error_code,
@@ -320,6 +323,8 @@ class YooKassaMCP:
         receipt: Receipt | Mapping[str, Any],
         save_payment_method: SavePaymentMethod | None = None,
         payment_method_id: str | None = None,
+        *,
+        booking_id: int | None = None,
     ) -> Payment:
         """Создает платеж с чеком без повторов."""
         return await self._invoke(
@@ -332,6 +337,7 @@ class YooKassaMCP:
                 payment_method_id=payment_method_id,
             ),
             payment_data,
+            booking_id=booking_id,
         )
 
     async def get_payment(self, id: str) -> Payment:

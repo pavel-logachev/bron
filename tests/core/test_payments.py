@@ -39,7 +39,14 @@ class FakeGateway:
     create_but_lose_answer: bool = False
 
     async def create_payment(
-        self, amount_kop, description, receipt, save_payment_method=None, payment_method_id=None
+        self,
+        amount_kop,
+        description,
+        receipt,
+        save_payment_method=None,
+        payment_method_id=None,
+        *,
+        booking_id=None,
     ):
         n = len(self.payments) + 1
         p = Payment(

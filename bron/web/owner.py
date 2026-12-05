@@ -249,7 +249,9 @@ def owner_state(request: Request, slug: str, x_owner_key: str = Header(default="
             )
         )
         step_rows: list[dict] = []
+        previous_key = None
         for x in steps:
+            yk_detail = (x.detail or {}) if x.kind == "yookassa" else {}
             row = {
                 "time": from_db(x.created_at).astimezone(ZoneInfo(tz)).strftime("%H:%M:%S"),
                 "who": "ИИ-помощник покупателя через\u00a0MCP"
@@ -260,8 +262,8 @@ def owner_state(request: Request, slug: str, x_owner_key: str = Header(default="
                 if x.name in OWNER_STEP_RU
                 else "ИИ-администратор",
                 "what": YOOKASSA_STEP_RU.get(x.name, x.name).format(
-                    amount=rub((x.detail or {}).get("amount_kop", 0)),
-                    booking=(x.detail or {}).get("booking_id", ""),
+                    amount=rub(yk_detail.get("amount_kop", 0)),
+                    booking=yk_detail.get("booking_id", ""),
                 )
                 if x.kind == "yookassa"
                 else OWNER_STEP_RU.get(x.name) or STEP_RU.get(x.name, x.name),
@@ -269,14 +271,18 @@ def owner_state(request: Request, slug: str, x_owner_key: str = Header(default="
                 "ok": x.ok,
                 "count": 1,
             }
-            last = step_rows[-1] if step_rows else None
-            # Фоновая проверка оплаты повторяет один и тот же вызов: показываем его одной строкой.
-            if last and (last["who"], last["tool"], last["ok"]) == (row["who"], row["tool"], row["ok"]):
-                last["count"] += 1
+            for field in ("payment_id", "booking_id"):
+                if field in yk_detail:
+                    row[field] = yk_detail[field]
+            # Сворачиваем соседние повторы одного вызова, не смешивая платежи и записи.
+            key = tuple(row.get(field) for field in ("who", "tool", "ok", "payment_id", "booking_id", "what"))
+            if key == previous_key:
+                step_rows[-1]["count"] += 1
                 continue
             if len(step_rows) == 40:
                 break
             step_rows.append(row)
+            previous_key = key
         paid_today = [b for b in bookings if b.status is BookingStatus.PAID]
         return {
             "name": t.name,
