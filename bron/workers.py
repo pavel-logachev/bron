@@ -28,7 +28,7 @@ async def run_forever(services: Services, interval: float = 5.0) -> None:
     while True:
         try:
             counts = await tick(services)
-            if counts:
+            if set(counts) - {"pending"}:
                 log.info("tick %s", counts)
         except Exception:
             log.exception("Ошибка фоновой задачи")
