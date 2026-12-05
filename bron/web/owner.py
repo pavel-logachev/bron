@@ -82,6 +82,13 @@ YOOKASSA_STEP_RU = {
     "get_refund": "проверил статус возврата",
     "get_refunds": "сверил возвраты",
     "get_receipts": "проверил чеки",
+    "payment_succeeded": "оплата {amount} прошла, запись №{booking} подтверждена",
+    "refund_succeeded": "возврат {amount} прошел по записи №{booking}",
+}
+# События по ответу ЮKassa: какой вызов их показал.
+YOOKASSA_EVENT_TOOL = {
+    "payment_succeeded": "get_payment → succeeded",
+    "refund_succeeded": "refund → succeeded",
 }
 # Инструменты помощника владельца: в журнале подписаны отдельно от ИИ-администратора клиентов.
 OWNER_STEP_RU = {
@@ -252,10 +259,13 @@ def owner_state(request: Request, slug: str, x_owner_key: str = Header(default="
                 else "Помощник владельца"
                 if x.name in OWNER_STEP_RU
                 else "ИИ-администратор",
-                "what": YOOKASSA_STEP_RU.get(x.name, x.name)
+                "what": YOOKASSA_STEP_RU.get(x.name, x.name).format(
+                    amount=rub((x.detail or {}).get("amount_kop", 0)),
+                    booking=(x.detail or {}).get("booking_id", ""),
+                )
                 if x.kind == "yookassa"
                 else OWNER_STEP_RU.get(x.name) or STEP_RU.get(x.name, x.name),
-                "tool": x.name,
+                "tool": YOOKASSA_EVENT_TOOL.get(x.name, x.name),
                 "ok": x.ok,
                 "count": 1,
             }

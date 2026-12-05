@@ -90,6 +90,9 @@ async def test_owner_refund_only_by_button(owner) -> None:
     assert r.json()["amount"] == "1 050 ₽"
     with services.factory() as s:
         assert s.get(Booking, booking_id) is not None
+    assert r.json()["status"] == "succeeded"
+    steps = c.get("/api/owner/yulia/state", headers=h).json()["steps"]
+    assert any(x["tool"] == "refund → succeeded" and "1 050 ₽" in x["what"] for x in steps)
 
 
 @pytest.mark.parametrize(
@@ -365,3 +368,12 @@ def test_background_status_reads_are_journaled_once_a_minute(tmp_path, monkeypat
         ("create_payment", True),
         ("get_payment", False),
     ]
+
+
+async def test_succeeded_payment_and_refund_show_in_journal(owner) -> None:
+    c, services, gw, key = owner
+    booking_id = await _paid_and_cancelled(services, gw)
+    steps = c.get("/api/owner/yulia/state", headers={"X-Owner-Key": key}).json()["steps"]
+    paid = [x for x in steps if x["tool"] == "get_payment → succeeded"]
+    assert len(paid) == 1 and f"запись №{booking_id} подтверждена" in paid[0]["what"]
+    assert paid[0]["who"] == "MCP\u00a0ЮKassa"

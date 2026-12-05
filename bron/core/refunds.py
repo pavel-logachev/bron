@@ -15,7 +15,7 @@ from sqlalchemy import CheckConstraint, ForeignKey, String, func, or_, select, u
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
 from bron.core.booking import Booking, BookingStatus, _set, cancel_hold
-from bron.core.journal import OwnerTask, OwnerTaskKind
+from bron.core.journal import AgentStep, OwnerTask, OwnerTaskKind
 from bron.core.models import Tenant
 from bron.core.payments import PaymentReceiptSnapshot, PaymentRecord, PaymentStatus, _contact, notify_client
 from bron.core.timeutil import from_db, to_db
@@ -283,6 +283,15 @@ def _apply_refund(
                 record.status = RefundStatus(remote.status)
                 if record.status is RefundStatus.SUCCEEDED:
                     _complete(s, record, now)
+                    s.add(
+                        AgentStep(
+                            tenant_id=record.payment.tenant_id,
+                            kind="yookassa",
+                            name="refund_succeeded",
+                            detail={"booking_id": record.payment.booking_id, "amount_kop": record.amount_kop},
+                            created_at=to_db(now),
+                        )
+                    )
             elif rejected:
                 record.status = RefundStatus.CANCELED
             record.checked_at = to_db(now)
