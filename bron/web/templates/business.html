@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>{{ t.name }} – запись онлайн</title>
+  <meta name="description" content="{{ t.description }}">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="page">
+    <header class="top">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">{{ t.name[:1] }}</div>
+        <div>
+          <h1>{{ t.name }}</h1>
+          <p class="muted">{{ t.address }}</p>
+        </div>
+      </div>
+      <button class="price-toggle" type="button" aria-expanded="false" aria-controls="prices">Цены</button>
+    </header>
+
+    <main class="layout">
+      <aside class="info" id="prices">
+        <p class="lead">{{ t.description }}</p>
+        {% for group, items in groups.items() %}
+        <section class="group">
+          <h2>{{ group }}</h2>
+          <ul class="services">
+            {% for s in items %}
+            <li>
+              <div class="svc-head">
+                <span class="svc-name">{{ s.name }}</span>
+                <span class="svc-price">{{ s.price }}</span>
+              </div>
+              <div class="svc-meta">{{ s.duration_min }} мин · предоплата {{ s.prepay }}</div>
+              <button class="ask" type="button" data-ask="Хочу записаться на {{ s.name }}">Записаться</button>
+            </li>
+            {% endfor %}
+          </ul>
+        </section>
+        {% endfor %}
+        <p class="note">Окно закрепляется за вами после предоплаты через ЮKassa. Остаток – на месте. Чек приходит на телефон или почту.</p>
+      </aside>
+
+      <section class="chat" aria-label="Чат с администратором">
+        <div class="chat-head">
+          <div>
+            <div class="chat-title">Администратор</div>
+            <div class="chat-sub">Подберет время и пришлет ссылку на предоплату</div>
+          </div>
+        </div>
+
+        <div class="messages" id="messages" aria-live="polite">
+          <div class="msg bot">Здравствуйте! Напишите, какую услугу и когда хотите – подберу свободное время.</div>
+        </div>
+
+        <div class="booking" id="booking" hidden>
+          <div class="booking-row">
+            <div>
+              <div class="booking-title" id="b-title"></div>
+              <div class="booking-time" id="b-time"></div>
+            </div>
+            <span class="badge" id="b-status"></span>
+          </div>
+          <div class="booking-money" id="b-money"></div>
+          <div class="booking-hold" id="b-hold" hidden></div>
+          <a class="pay" id="b-pay" href="#" target="_blank" rel="noopener" hidden>Оплатить</a>
+        </div>
+
+        <div class="chips" id="chips">
+          {% for s in chips %}
+          <button type="button" data-ask="Хочу записаться на {{ s.name }} в ближайшие дни">{{ s.name }}</button>
+          {% endfor %}
+          <button type="button" data-ask="Какие окна есть завтра?">Окна на завтра</button>
+          <button type="button" data-ask="Что вы посоветуете?">Посоветуйте</button>
+        </div>
+
+        <form class="composer" id="composer" autocomplete="off">
+          <label class="sr" for="text">Сообщение</label>
+          <textarea id="text" rows="1" maxlength="2000" placeholder="Что и когда хотите?" required></textarea>
+          <button type="submit" id="send" aria-label="Отправить">
+            <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M3.4 20.4 21 12 3.4 3.6 3.4 10l12.6 2-12.6 2z" fill="currentColor"/></svg>
+          </button>
+        </form>
+      </section>
+    </main>
+
+    <footer class="foot muted">
+      Запись ведет ИИ-администратор «Брони». Оплата – на защищенной форме ЮKassa. Возвраты решает {{ t.name }}.
+    </footer>
+  </div>
+  <script>window.BRON = {slug: {{ t.slug|tojson }}, session: {{ session|tojson }}};</script>
+  <script src="/static/chat.js"></script>
+</body>
+</html>

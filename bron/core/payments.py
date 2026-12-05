@@ -23,7 +23,7 @@ from sqlalchemy import ForeignKey, String, select
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
 from bron.core.booking import Booking, BookingStatus, mark_paid
-from bron.core.journal import OwnerTask, OwnerTaskKind
+from bron.core.journal import Conversation, OwnerTask, OwnerTaskKind
 from bron.core.models import Client, Tenant
 from bron.core.pricing import receipt_payment_mode
 from bron.core.timeutil import from_db, to_db
@@ -165,6 +165,21 @@ def _record(
     return rec
 
 
+def rub_text(kop: int) -> str:
+    return f"{kop // 100:,}".replace(",", "\u00a0") + "\u00a0₽"
+
+
+def notify_client(s: Session, b: Booking, text: str, now: datetime) -> None:
+    """Сообщение клиенту в его диалог: веб-чат покажет его, Telegram отправит (задача #12)."""
+    conv = s.scalars(
+        select(Conversation).where(Conversation.booking_id == b.id).order_by(Conversation.id.desc())
+    ).first()
+    if conv is None:
+        return
+    conv.messages = [*(conv.messages or []), {"role": "assistant", "content": text, "event": "payment"}]
+    conv.updated_at = to_db(now)
+
+
 async def apply_status(s: Session, rec: PaymentRecord, yk: YkPayment, now: datetime) -> str:
     """Применяет статус ЮKassa к платежу и брони. Возвращает итог для агента."""
     rec.status = PaymentStatus(yk.status) if yk.status in PaymentStatus._value2member_map_ else rec.status
@@ -193,6 +208,14 @@ async def apply_status(s: Session, rec: PaymentRecord, yk: YkPayment, now: datet
         s.commit()
         return "paid"
     if mark_paid(s, b, now):
+        tz = t.timezone if t else "Europe/Moscow"
+        loc = from_db(b.start_at).astimezone(ZoneInfo(tz))
+        notify_client(
+            s,
+            b,
+            f"Оплата {rub_text(rec.amount_kop)} получена, вы записаны: {b.service.name}, {loc:%d.%m в %H:%M}. Чек ЮKassa придет на ваш контакт.",
+            now,
+        )
         s.commit()
         return "paid"
     tz = t.timezone if t else "Europe/Moscow"
