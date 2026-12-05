@@ -130,6 +130,23 @@ async def test_refund_limit_includes_partial_and_can_return_remaining(s, studio)
     assert len(gw.refund_calls) == 2
 
 
+async def test_poll_closes_task_refunded_in_yookassa_cabinet(s, studio):
+    from bron.core.refunds import poll_refunds, request_cancel
+
+    gw = RefundGateway()
+    booking, payment = await paid_booking(s, studio, gw)
+    request_cancel(s, booking, NOW + timedelta(minutes=1))
+    for i, amount in enumerate((10_000, 95_000)):
+        r = Refund(f"outside-{i}", "succeeded", amount, payment.yk_payment_id, "Возврат из кабинета")
+        gw.refunds[r.id] = r
+    counts = await poll_refunds(s, lambda _: gw, NOW + timedelta(minutes=2))
+    assert counts == {"external": 1}
+    assert s.scalars(select(OwnerTask)).one().status == "done"
+    assert booking.status is BookingStatus.REFUNDED
+    assert await poll_refunds(s, lambda _: gw, NOW + timedelta(minutes=3)) == {}
+    assert gw.refund_calls == []
+
+
 async def test_refund_made_in_yookassa_cabinet_reduces_remaining(s, studio):
     from bron.core.refunds import RefundStatus, refund_payment
 

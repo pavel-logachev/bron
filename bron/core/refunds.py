@@ -59,7 +59,8 @@ def _utc_iso(value: datetime) -> str:
     return from_db(value).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _remaining(s: Session, payment: PaymentRecord, *, succeeded_only: bool = False) -> int:
+def refund_remaining(s: Session, payment: PaymentRecord, *, succeeded_only: bool = False) -> int:
+    """Остаток платежа с учетом возвратов, в том числе еще не завершенных."""
     status = (
         RefundRecord.status == RefundStatus.SUCCEEDED
         if succeeded_only
@@ -118,7 +119,7 @@ def request_cancel(s: Session, booking: Booking, now: datetime) -> Booking:
     if booking.status is BookingStatus.CANCEL_REQUESTED:
         payments = _booking_payments(s, booking)
         for payment in payments or [None]:
-            amount = _remaining(s, payment, succeeded_only=True) if payment else booking.prepay_kop
+            amount = refund_remaining(s, payment, succeeded_only=True) if payment else booking.prepay_kop
             if amount > 0:
                 s.add(
                     OwnerTask(
@@ -201,7 +202,7 @@ def _reserve(
         )
         if unknown is not None:
             raise RefundError("unknown", "Исход предыдущего возврата неизвестен, дождитесь сверки с ЮKassa")
-        remaining = _remaining(s, payment)
+        remaining = refund_remaining(s, payment)
         amount = remaining if amount_kop is None else amount_kop
         if type(amount) is not int or not 0 < amount <= remaining:
             raise RefundError(
@@ -229,7 +230,7 @@ def _complete(s: Session, record: RefundRecord, now: datetime) -> None:
     payment = record.payment
     booking = payment.booking
     s.refresh(booking)
-    if _remaining(s, payment, succeeded_only=True) == 0:
+    if refund_remaining(s, payment, succeeded_only=True) == 0:
         tasks = s.scalars(
             select(OwnerTask).where(
                 OwnerTask.tenant_id == record.tenant_id,
@@ -245,7 +246,7 @@ def _complete(s: Session, record: RefundRecord, now: datetime) -> None:
         if booking.status in (BookingStatus.CANCEL_REQUESTED, BookingStatus.PAID):
             booking_payments = _booking_payments(s, booking)
             if any(p.id == payment.id for p in booking_payments) and all(
-                _remaining(s, p, succeeded_only=True) == 0 for p in booking_payments
+                refund_remaining(s, p, succeeded_only=True) == 0 for p in booking_payments
             ):
                 _set(booking, BookingStatus.REFUNDED, now)
     notify_client(
@@ -282,13 +283,15 @@ def _apply_refund(
     return record.status
 
 
-async def sync_remote_refunds(s: Session, gw: RefundGateway, payment: PaymentRecord, now: datetime) -> int:
+async def sync_remote_refunds(
+    s: Session, gw: RefundGateway, payment: PaymentRecord, now: datetime
+) -> list[RefundRecord]:
     """Учитывает возвраты, сделанные мимо «Брони», например в личном кабинете ЮKassa.
 
     Без этого остаток к возврату завышен, и ЮKassa отклонит возврат на полную сумму.
     """
     if not payment.yk_payment_id:
-        return 0
+        return []
     known = set(s.scalars(select(RefundRecord.yk_refund_id).where(RefundRecord.yk_refund_id.is_not(None))))
     ours = set(
         s.scalars(
@@ -297,7 +300,7 @@ async def sync_remote_refunds(s: Session, gw: RefundGateway, payment: PaymentRec
             )
         )
     )
-    added = 0
+    added: list[RefundRecord] = []
     async for remote in _pages(
         lambda cursor: gw.list_refunds(payment_id=payment.yk_payment_id, cursor=cursor)
     ):
@@ -308,21 +311,24 @@ async def sync_remote_refunds(s: Session, gw: RefundGateway, payment: PaymentRec
             or any(key in (remote.description or "") for key in ours)
         ):
             continue
-        s.add(
-            RefundRecord(
-                tenant_id=payment.tenant_id,
-                booking_id=payment.booking_id,
-                payment_id=payment.id,
-                yk_refund_id=remote.id,
-                amount_kop=remote.amount_kop,
-                status=RefundStatus(remote.status),
-                reason="Возврат вне «Брони» (кабинет ЮKassa)",
-                created_at=to_db(now),
-                checked_at=to_db(now),
-            )
+        record = RefundRecord(
+            tenant_id=payment.tenant_id,
+            booking_id=payment.booking_id,
+            payment_id=payment.id,
+            yk_refund_id=remote.id,
+            amount_kop=remote.amount_kop,
+            status=RefundStatus(remote.status),
+            reason="Возврат вне «Брони» (кабинет ЮKassa)",
+            created_at=to_db(now),
+            checked_at=to_db(now),
         )
-        added += 1
+        s.add(record)
+        added.append(record)
     if added:
+        s.flush()
+        done = [r for r in added if r.status is RefundStatus.SUCCEEDED]
+        if done and refund_remaining(s, payment, succeeded_only=True) == 0:
+            _complete(s, done[-1], now)  # задачи владельца закрываются, бронь – «возвращена»
         s.commit()
     return added
 
@@ -396,6 +402,24 @@ async def poll_refunds(s: Session, gw_for: Callable[[int], RefundGateway], now: 
         except YooKassaError:
             result = "error"
         counts[result] = counts.get(result, 0) + 1
+    # Возвраты из кабинета ЮKassa по открытым задачам владельца: задача не должна предлагать вернуть уже возвращенное.
+    payment_ids = set(
+        s.scalars(
+            select(OwnerTask.payment_id).where(
+                OwnerTask.status == "open",
+                OwnerTask.payment_id.is_not(None),
+                OwnerTask.kind.in_((*_EXCEPTION_TASKS, OwnerTaskKind.REFUND_REQUEST)),
+            )
+        )
+    )
+    for payment in s.scalars(select(PaymentRecord).where(PaymentRecord.id.in_(payment_ids))):
+        if payment.status is not PaymentStatus.SUCCEEDED:
+            continue
+        try:
+            if await sync_remote_refunds(s, gw_for(payment.tenant_id), payment, now):
+                counts["external"] = counts.get("external", 0) + 1
+        except YooKassaError:
+            counts["error"] = counts.get("error", 0) + 1
     return counts
 
 

@@ -32,6 +32,28 @@
       <div id="tasks"></div>
     </section>
 
+    <section class="panel assistant" aria-labelledby="ai-h">
+      <div class="assistant-head">
+        <h2 id="ai-h">Помощник</h2>
+        <p class="muted small">Спросите о записях и деньгах обычными словами. Возвраты, отмены и закрытие времени – только после вашего подтверждения.</p>
+      </div>
+      <div class="messages ai-log" id="ai-log" aria-live="polite"></div>
+      <div id="ai-proposals"></div>
+      <div class="chips" id="ai-chips">
+        <button type="button">Что у меня завтра?</button>
+        <button type="button">Сколько пришло за неделю?</button>
+        <button type="button">Кто не оплатил?</button>
+        <button type="button">В субботу с 12 до 15 я занята</button>
+      </div>
+      <form class="composer" id="ai-form" autocomplete="off">
+        <label class="sr" for="ai-text">Вопрос помощнику</label>
+        <textarea id="ai-text" rows="1" maxlength="2000" placeholder="Вопрос или поручение" required></textarea>
+        <button type="submit" id="ai-send" aria-label="Отправить">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M3.4 20.4 21 12 3.4 3.6 3.4 10l12.6 2-12.6 2z" fill="currentColor"/></svg>
+        </button>
+      </form>
+    </section>
+
     <div class="cols">
       <section class="panel" aria-labelledby="book-h">
         <h2 id="book-h">Записи</h2>

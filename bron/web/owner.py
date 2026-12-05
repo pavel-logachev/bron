@@ -17,7 +17,7 @@ from bron.core.booking import Booking, BookingStatus
 from bron.core.journal import AgentStep, OwnerTask
 from bron.core.models import Tenant
 from bron.core.payments import PaymentRecord, PaymentStatus
-from bron.core.refunds import RefundError, RefundRecord, reconcile_day, refund_payment
+from bron.core.refunds import RefundError, reconcile_day, refund_payment, refund_remaining
 from bron.core.timeutil import from_db, to_db, utcnow
 from bron.services import Services
 from bron.web.routes import templates
@@ -68,7 +68,12 @@ class RefundIn(BaseModel):
 def _tenant(services: Services, slug: str, key: str | None) -> Tenant:
     with services.factory() as s:
         t = s.scalars(select(Tenant).where(Tenant.slug == slug)).first()
-        if t is None or not key or not t.owner_secret or not secrets.compare_digest(t.owner_secret, key):
+        if (
+            t is None
+            or not key
+            or not t.owner_secret
+            or not secrets.compare_digest(t.owner_secret.encode(), key.encode())
+        ):
             raise HTTPException(403, "Нет доступа к кабинету")
         s.expunge(t)
         return t
@@ -165,7 +170,7 @@ def owner_state(request: Request, slug: str, x_owner_key: str = Header(default="
             if task.kind.value != "handoff" and b is not None:
                 rec = _refund_target(s, task, b)
                 if rec is not None:
-                    refundable = rec.amount_kop - _refunded(s, rec)
+                    refundable = refund_remaining(s, rec)
             task_rows.append(
                 {
                     "id": task.id,
@@ -220,14 +225,6 @@ def _refund_target(s, task: OwnerTask, b: Booking) -> PaymentRecord | None:
         .where(PaymentRecord.booking_id == b.id, PaymentRecord.status == PaymentStatus.SUCCEEDED)
         .order_by(PaymentRecord.id.desc())
     ).first()
-
-
-def _refunded(s, rec: PaymentRecord) -> int:
-    return sum(
-        r.amount_kop
-        for r in s.scalars(select(RefundRecord).where(RefundRecord.payment_id == rec.id))
-        if r.status.value != "canceled"
-    )
 
 
 @router.post("/api/owner/{slug}/tasks/{task_id}/refund")
