@@ -138,6 +138,8 @@ class Gateway(Protocol):
         receipt: dict,
         save_payment_method: str | None = None,
         payment_method_id: str | None = None,
+        *,
+        booking_id: int | None = None,
     ) -> YkPayment: ...
 
     async def get_payment(self, id: str) -> YkPayment: ...
@@ -263,7 +265,7 @@ def _apply_status(s: Session, rec: PaymentRecord, yk: YkPayment, now: datetime) 
                 tenant_id=rec.tenant_id,
                 kind="yookassa",
                 name="payment_succeeded",
-                detail={"booking_id": b.id, "amount_kop": rec.amount_kop},
+                detail={"booking_id": b.id, "amount_kop": rec.amount_kop, "payment_id": yk.id[:8]},
                 created_at=to_db(now),
             )
         )
@@ -540,7 +542,9 @@ async def _pay_locked(
         else {"save_payment_method": "optional" if save_card else None}
     )
     try:
-        yk = await gw.create_payment(amount, _payment_description(b, t.timezone, purpose), receipt, **args)
+        yk = await gw.create_payment(
+            amount, _payment_description(b, t.timezone, purpose), receipt, booking_id=b.id, **args
+        )
     except Transport:
         yk = None
     except YooKassaError as e:

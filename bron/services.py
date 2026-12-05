@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import threading
+from collections import OrderedDict
 from contextlib import suppress
 from functools import cached_property, partial
 from time import monotonic
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from bron.config import Settings
 from bron.core.journal import AgentStep
 from bron.core.models import Tenant
+from bron.core.payments import PaymentRecord
+from bron.core.refunds import RefundRecord
 from bron.core.timeutil import to_db, utcnow
 from bron.core.vault import seal, unseal
 from bron.db import init_db, make_engine, make_session_factory
@@ -26,7 +30,8 @@ class Services:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._gateways: dict[int, YooKassaMCP] = {}
-        self._journal_reads: dict[tuple[int, str], float] = {}
+        self._journal_reads: OrderedDict[tuple[int, str, str | None], float] = OrderedDict()
+        self._journal_lock = threading.Lock()
 
     @cached_property
     def factory(self) -> sessionmaker[Session]:
@@ -81,17 +86,29 @@ class Services:
         return self._gateways[tenant_id]
 
     def _yookassa_journal(
-        self, tenant_id: int, name: str, args: dict, duration_ms: int, ok: bool, error: str | None
+        self,
+        tenant_id: int,
+        name: str,
+        payment_id: str | None,
+        refund_id: str | None,
+        booking_id: int | None,
+        duration_ms: int,
+        ok: bool,
+        error: str | None,
     ) -> None:
         # Вызов MCP ЮKassa может идти внутри открытой транзакции брони: пишем журнал из потока,
         # он дождется освобождения базы и не задержит сам платеж. Аргументы не храним – там чек.
         # Фоновая проверка оплат читает статус каждые несколько секунд: успешные чтения пишем
         # не чаще раза в минуту, иначе они вытеснят из журнала все остальное.
         if ok and name.startswith("get_"):
-            now = monotonic()
-            if now - self._journal_reads.get((tenant_id, name), -60.0) < 60:
-                return
-            self._journal_reads[(tenant_id, name)] = now
+            with self._journal_lock:
+                now = monotonic()
+                while self._journal_reads and now - next(iter(self._journal_reads.values())) >= 60:
+                    self._journal_reads.popitem(last=False)
+                key = (tenant_id, name, payment_id)
+                if key in self._journal_reads:
+                    return
+                self._journal_reads[key] = now
         step = {
             "tenant_id": tenant_id,
             "kind": "yookassa",
@@ -101,7 +118,33 @@ class Services:
             "duration_ms": duration_ms,
             "created_at": to_db(utcnow()),
         }
-        threading.Thread(target=self.write_journal_step, args=(step,), daemon=True).start()
+        threading.Thread(
+            target=self._write_yookassa_step, args=(step, payment_id, refund_id, booking_id), daemon=True
+        ).start()
+
+    def _write_yookassa_step(
+        self, step: dict, payment_id: str | None, refund_id: str | None, booking_id: int | None
+    ) -> None:
+        # Запрос по полному id выполняем только в потоке журнала; в detail идет лишь его начало.
+        with suppress(Exception), self.factory() as s:
+            if (booking_id is None and payment_id) or (payment_id is None and refund_id):
+                query = select(PaymentRecord.booking_id, PaymentRecord.yk_payment_id).where(
+                    PaymentRecord.tenant_id == step["tenant_id"]
+                )
+                if payment_id:
+                    query = query.where(PaymentRecord.yk_payment_id == payment_id)
+                else:
+                    query = query.join(RefundRecord, RefundRecord.payment_id == PaymentRecord.id).where(
+                        RefundRecord.yk_refund_id == refund_id
+                    )
+                match = s.execute(query).first()
+                if match is not None:
+                    booking_id, payment_id = match
+        if payment_id:
+            step["detail"]["payment_id"] = payment_id[:8]
+        if booking_id is not None:
+            step["detail"]["booking_id"] = booking_id
+        self.write_journal_step(step)
 
     def write_journal_step(self, step: dict) -> None:
         with suppress(Exception), self.factory() as s:

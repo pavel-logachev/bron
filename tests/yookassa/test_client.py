@@ -205,7 +205,7 @@ def test_expired_session_is_reinitialized_on_read(http_status):
 
 @pytest.mark.parametrize("tool", ["create_payment", "create_refund"])
 @pytest.mark.parametrize("failure", ["timeout", "server", "session"])
-def test_write_never_retried_and_journal_masks_contact(tool, failure):
+def test_write_never_retried_and_journal_omits_contact(tool, failure):
     attempts, entries = [], []
 
     def handle(req):
@@ -234,9 +234,10 @@ def test_write_never_retried_and_journal_masks_contact(tool, failure):
 
     asyncio.run(run())
     assert len(attempts) == len(entries) == 1
-    name, args, duration_ms, ok, error_code = entries[0]
+    name, payment_id, refund_id, booking_id, duration_ms, ok, error_code = entries[0]
     assert name == tool and duration_ms >= 0 and not ok and error_code
-    assert args["receipt"]["customer"] == {"email": "***"}
+    assert payment_id == ("p-1" if tool == "create_refund" else None)
+    assert refund_id is None and booking_id is None
     assert "smoke@example.com" not in repr(entries) and TOKEN not in repr(entries)
 
 

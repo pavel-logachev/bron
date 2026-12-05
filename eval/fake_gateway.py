@@ -23,6 +23,8 @@ class FakeGateway:
         receipt: dict,
         save_payment_method: str | None = None,
         payment_method_id: str | None = None,
+        *,
+        booking_id: int | None = None,
     ) -> Payment:
         number = len(self.payments) + 1
         payment = Payment(

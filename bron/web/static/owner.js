@@ -165,6 +165,8 @@
       li.append(what);
       const sub = el("span", "sub");
       sub.append(el("span", "src", s.who), " · ", el("code", "", s.tool));
+      if (s.payment_id) sub.append(` · платеж ${s.payment_id}`);
+      if (s.booking_id) sub.append(` · запись №${s.booking_id}`);
       li.append(sub);
       box.append(li);
     }
