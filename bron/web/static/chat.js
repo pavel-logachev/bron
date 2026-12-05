@@ -92,28 +92,29 @@
     const save = $("b-save");
     saveWrap.hidden = !onHold || !b.payment_url || !b.save_card;
     save.checked = b.save_card === "on";
-    save.disabled = b.save_card === "on";
-    $("b-save-text").textContent = b.save_card === "on"
-      ? "Карта сохранится после оплаты"
-      : "Запомнить карту для следующих записей";
+    save.disabled = false;
+    $("b-save-text").textContent = "Запомнить карту для следующих записей";
   }
 
   $("b-save").addEventListener("change", async (e) => {
     const box = e.target;
-    if (!box.checked || busy) { box.checked = false; return; }
+    const on = box.checked;
+    if (busy) { box.checked = !on; return; }
     box.disabled = true;
     try {
       const r = await fetch(`/api/t/${slug}/save-card`, {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({session: sid}),
+        body: JSON.stringify({session: sid, on}),
       });
       if (!r.ok) throw new Error(String(r.status));
       showState(await r.json());
     } catch (_) {
-      box.checked = false;
+      box.checked = !on;
       box.disabled = false;
-      add("Не получилось подготовить оплату с сохранением карты. Оплатить можно и без этого.", "bot");
+      add(on
+        ? "Не получилось подготовить оплату с сохранением карты. Оплатить можно и без этого."
+        : "Не получилось убрать сохранение карты. Попробуйте еще раз.", "bot");
     }
   });
 
@@ -209,6 +210,18 @@
     toggle.focus();
   });
   document.querySelectorAll("[data-ask]").forEach((b) => b.addEventListener("click", () => {
+    // Необратимое действие (отмена) – со вторым нажатием: первое только спрашивает «Точно?».
+    if (b.dataset.confirm) {
+      if (!b.dataset.label) b.dataset.label = b.textContent;
+      const disarm = () => { clearTimeout(b._t); b.classList.remove("armed"); b.textContent = b.dataset.label; };
+      if (!b.classList.contains("armed")) {
+        b.classList.add("armed");
+        b.textContent = b.dataset.confirm;
+        b._t = setTimeout(disarm, 4000);
+        return;
+      }
+      disarm();
+    }
     if (!desktop.matches) setPrices(false);
     ask(b.dataset.ask);
   }));

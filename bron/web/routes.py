@@ -221,9 +221,13 @@ def booking(request: Request, slug: str, session: str) -> dict[str, Any]:
         return chat_state(s, t, _conversation(s, t, session))
 
 
+class SaveCardIn(SessionIn):
+    on: bool = True
+
+
 @router.post("/api/t/{slug}/save-card")
-async def save_card(request: Request, slug: str, body: SessionIn) -> dict[str, Any]:
-    """Клиент отметил «Запомнить карту»: та же бронь, новая ссылка с сохранением способа оплаты."""
+async def save_card(request: Request, slug: str, body: SaveCardIn) -> dict[str, Any]:
+    """Клиент поставил или снял «Запомнить карту»: та же бронь, новая ссылка с нужным режимом карты."""
     services = services_of(request)
     t = tenant_by_slug(services, slug)
     with services.factory() as s:
@@ -239,7 +243,7 @@ async def save_card(request: Request, slug: str, body: SessionIn) -> dict[str, A
             raise HTTPException(409, "Нет брони, которая ждет оплаты")
         try:
             await get_or_create_link(
-                s, services.gateway(t.id), b, utcnow(), save_card=True, conversation_id=conv.id
+                s, services.gateway(t.id), b, utcnow(), save_card=body.on, conversation_id=conv.id
             )
         except PaymentError as e:
             raise HTTPException(409, e.message) from e

@@ -415,7 +415,7 @@ async def reschedule_booking(ctx: ToolContext, args: dict[str, Any]) -> dict[str
         note = (
             "Предоплата зачтена, повторно платить не нужно"
             if b.status is BookingStatus.PAID
-            else ("Срок удержания и сумма предоплаты не изменились")
+            else "Запись еще не подтверждена: срок удержания прежний, предоплата та же, оплата кнопкой в карточке записи"
         )
         return {"ok": True, **booking_info(b, t.timezone), "note": note}
 
