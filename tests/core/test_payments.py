@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
@@ -68,6 +69,10 @@ class FakeGateway:
         return self.payments[id]
 
     async def list_payments(self, *, created_at_gte=None, limit=None):
+        # Как настоящий MCP ЮKassa: дата с миллисекундами, иначе ошибка JSON-RPC.
+        assert created_at_gte is None or re.fullmatch(
+            r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", created_at_gte
+        )
         return Page(items=tuple(self.payments.values()))
 
     def pay(self, id: str, method_id: str | None = None, saved: bool | None = None) -> None:

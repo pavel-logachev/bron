@@ -364,7 +364,9 @@ async def resolve_unknown(s: Session, gw: Gateway, rec: PaymentRecord, now: date
     # Время в описании могло измениться при переносе. Номер брони и сумма неизменны.
     suffix = "" if rec.purpose is PaymentPurpose.PREPAY else f"/{rec.purpose.value}"
     prefix = f"Бронь №{rec.booking_id}{suffix}: "
-    since = (from_db(rec.created_at) - timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+    # MCP ЮKassa отвечает ошибкой JSON-RPC на микросекунды в дате, только миллисекунды.
+    since = (from_db(rec.created_at) - timedelta(minutes=1)).isoformat(timespec="milliseconds")
+    since = since.replace("+00:00", "Z")
     page = await gw.list_payments(created_at_gte=since, limit=50)
     known = set(
         s.scalars(select(PaymentRecord.yk_payment_id).where(PaymentRecord.yk_payment_id.is_not(None)))
