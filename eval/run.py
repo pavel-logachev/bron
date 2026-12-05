@@ -11,6 +11,7 @@ import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import datetime
 from importlib import import_module
 from math import ceil
@@ -131,6 +132,14 @@ async def _mcp(
     return json.dumps(data, ensure_ascii=False)
 
 
+class FixtureError(Exception):
+    """Окружение кейса не построено: это сбой подготовки, а не ответ агента."""
+
+
+# Модель для подготовки окружения; без нее используется модель агента.
+FIXTURE_LLM: ContextVar[LLM | None] = ContextVar("FIXTURE_LLM", default=None)
+
+
 async def _run_case(case: Case, now: datetime, llm: LLM | None, cache: FixtureCache) -> dict[str, Any]:
     row: dict[str, Any] = {
         "id": case.id,
@@ -166,6 +175,8 @@ async def _run_case(case: Case, now: datetime, llm: LLM | None, cache: FixtureCa
                 engine.dispose()
     except FixtureModelMissing:
         row.update(status="error", error="llm_missing_settings")
+    except FixtureError as error:
+        row.update(status="error", error=str(error))
     except LLMError as error:
         row.update(status="error", error=_error_code(str(error)))
     except OnboardError as error:
@@ -186,12 +197,26 @@ async def _on_database(
     gateway = FakeGateway()
     channel = ROLE_CHANNEL[case.role]
     with factory() as db:
-        tenant = await build_tenant(db, case, llm, cache)
-        db.commit()
-        conv = open_conversation(factory, tenant.id, channel, "eval", now) if case.channel == "chat" else None
-        booking = None
-        if case.state.strip():
-            fixture = await parse_state(case.state, tenant, now, llm, cache)
+        # Подготовка окружения – отдельная модель с длинным таймаутом: разбор прайса и состояния
+        # длиннее реплики агента, и его сбой не должен считаться ответом агента.
+        prep = FIXTURE_LLM.get() or llm
+        try:
+            tenant = await build_tenant(db, case, prep, cache)
+            db.commit()
+            conv = (
+                open_conversation(factory, tenant.id, channel, "eval", now)
+                if case.channel == "chat"
+                else None
+            )
+            booking = None
+            fixture = await parse_state(case.state, tenant, now, prep, cache) if case.state.strip() else None
+        except LLMError as error:
+            raise FixtureError("fixture_" + _error_code(str(error))) from error
+        except OnboardError as error:
+            if isinstance(error.__cause__, LLMError):
+                raise FixtureError("fixture_" + _error_code(str(error.__cause__))) from error
+            raise
+        if fixture is not None:
             conversation = db.get(Conversation, conv) if conv is not None and case.role != "owner" else None
             booking = await apply_state(db, tenant, gateway, fixture, now, channel, conversation)
 
@@ -308,6 +333,8 @@ async def _run(
     async with httpx.AsyncClient() as http:
         # Резерв выключен, иначе сравнение измеряло бы смесь моделей.
         llm = LLM(auth=auth, folder_id=folder, model=model, http=http) if auth and folder else None
+        if llm is not None:
+            FIXTURE_LLM.set(LLM(auth=auth, folder_id=folder, model=model, http=http, timeout=180.0))
         return await run_cases(cases, now, llm, cache=cache, jobs_limit=jobs)
 
 
