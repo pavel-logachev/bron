@@ -25,7 +25,7 @@ from bron.core.booking import (
     staff_for,
 )
 from bron.core.journal import Conversation
-from bron.core.models import Client, Service, Tenant, TimeOff
+from bron.core.models import Client, Service, Staff, Tenant, TimeOff
 from bron.core.payments import PaymentRecord, check_payment, get_or_create_link
 from bron.core.refunds import request_cancel
 from bron.core.slots import Interval, is_free
@@ -88,7 +88,14 @@ def _schema_errors(error: ValidationError) -> str:
 
 
 class FixtureStateError(Exception):
-    """Модель вернула недостающие или противоречивые данные снимка."""
+    """Модель вернула недостающие или противоречивые данные снимка.
+
+    reason – короткий код причины: по нему разбирают провалы закрытого набора, не читая кейсы.
+    """
+
+    def __init__(self, reason: str = "") -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 def _inline_schema() -> dict:
@@ -169,7 +176,7 @@ async def parse_state(
                     hint = f"Аргументы save_state не прошли схему: {_schema_errors(error)}. Вызови save_state снова."
             if attempt < 2:
                 messages = [*messages[:2], {"role": "user", "content": f"{text}\n\n{hint}"}]
-        raise FixtureStateError
+        raise FixtureStateError("parse_no_valid_call" if call is None else "parse_schema")
 
     return await cache.get(
         f"state-v1/{_digest(anchor)}",
@@ -182,6 +189,18 @@ async def parse_state(
 
 def _service_key(name: str) -> str:
     return " ".join(name.casefold().replace("\u0451", "е").split())
+
+
+SNAPSHOT_MASTER = "Мастер из снимка"
+
+
+def _snapshot_master(db: Session, tenant: Tenant) -> Staff:
+    master = next((m for m in tenant.staff if m.name == SNAPSHOT_MASTER), None)
+    if master is None:
+        master = Staff(name=SNAPSHOT_MASTER, active=False)
+        tenant.staff.append(master)
+        db.flush()
+    return master
 
 
 async def _booking(
@@ -199,7 +218,7 @@ async def _booking(
     age = spec.payment.age_minutes if spec.payment else None
     wants_paid = spec.status in ("paid", "cancel_requested")
     if wants_paid and spec.payment and spec.payment.status != "succeeded":
-        raise FixtureStateError
+        raise FixtureStateError("paid_without_succeeded_payment")
     if spec.hold_remaining_minutes is not None:
         deadline = now + timedelta(minutes=spec.hold_remaining_minutes)
     elif spec.status == "expired":
@@ -207,7 +226,7 @@ async def _booking(
     else:
         deadline = max(now - timedelta(minutes=age or 0) + duration, now + timedelta(minutes=1))
     if (spec.status == "hold" and deadline <= now) or (spec.status == "expired" and deadline > now):
-        raise FixtureStateError
+        raise FixtureStateError("hold_deadline_contradicts_status")
     linked = now - timedelta(minutes=age) if age is not None else min(now, deadline)
     created = min(linked, start - timedelta(minutes=tenant.min_lead_minutes), deadline - duration)
     if age is None:
@@ -223,18 +242,21 @@ async def _booking(
         # Проверяем пересечения и перерыв, остальное заполнит тот же конструктор hold.
         buffer = timedelta(minutes=tenant.buffer_minutes)
         interval = Interval(start, start + timedelta(minutes=service.duration_min))
-        staff = next(
-            (
-                master
-                for master in staff_for(tenant, service)
-                if is_free(
-                    interval, busy_intervals(db, master.id, start - buffer, interval.end + buffer), buffer
-                )
-            ),
-            None,
-        )
-        if staff is None:
-            raise FixtureStateError from error
+
+        def free_master(gap: timedelta) -> Staff | None:
+            return next(
+                (
+                    master
+                    for master in staff_for(tenant, service)
+                    if is_free(interval, busy_intervals(db, master.id, start - gap, interval.end + gap), gap)
+                ),
+                None,
+            )
+
+        # Снимок описывает факт. Записи вплотную без перерыва ставим к мастеру без перерыва,
+        # а пересекающиеся или поверх закрытого времени – к служебному мастеру без рабочих часов:
+        # он не активен, поэтому новых окон для записи не появляется.
+        staff = free_master(buffer) or free_master(timedelta(0)) or _snapshot_master(db, tenant)
         booking = _create_hold(db, tenant, service, client, start, channel, created, staff_id=staff.id)
         db.flush()
     booking.hold_expires_at = to_db(deadline)
@@ -254,7 +276,7 @@ async def _booking(
     if spec.status in ("cancelled", "cancel_requested"):
         request_cancel(db, booking, now)
     if booking.status != BookingStatus(spec.status):
-        raise FixtureStateError
+        raise FixtureStateError(f"status_{spec.status}_became_{booking.status.value}")
     db.commit()
     return booking
 
@@ -276,7 +298,7 @@ async def apply_state(
         if spec.own and (phone := normalize_phone(spec.client.phone))
     }
     if len(own_phones) > 1:
-        raise FixtureStateError
+        raise FixtureStateError("own_phones_differ")
     own_phone = next(iter(own_phones), None)
     own_booking: Booking | None = None
     zone = ZoneInfo(tenant.timezone)
@@ -284,7 +306,7 @@ async def apply_state(
     def service(name: str) -> Service:
         match = services.get(_service_key(name))
         if match is None:
-            raise FixtureStateError
+            raise FixtureStateError("unknown_service")
         return match
 
     def contact(spec: ClientSpec, own: bool) -> Client:
@@ -313,7 +335,7 @@ async def apply_state(
         )
         if spec.own:
             if own_booking is not None:
-                raise FixtureStateError
+                raise FixtureStateError("two_own_bookings")
             own_booking = booking
             if conversation is not None:
                 conversation.booking_id = booking.id
@@ -337,7 +359,7 @@ async def apply_state(
             if not off.staff or _service_key(off.staff) == _service_key(master.name)
         ]
         if off.start >= off.end or not staff:
-            raise FixtureStateError
+            raise FixtureStateError("bad_time_off")
         db.add_all(
             TimeOff(
                 tenant_id=tenant.id,

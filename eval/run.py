@@ -35,7 +35,7 @@ from eval.cases import Case, check_expect, load_cases, resolve_now, tool_argumen
 from eval.fake_gateway import FakeGateway
 from eval.fixtures import FixtureCache, FixtureModelMissing, build_tenant
 from eval.invariants import INVARIANTS, invariant_snapshot
-from eval.state import apply_state, parse_state
+from eval.state import FixtureStateError, apply_state, parse_state
 
 DEFAULT_CASES = Path("eval/cases.jsonl")
 DEFAULT_CACHE = Path("eval/results/cache")
@@ -177,6 +177,10 @@ async def _run_case(case: Case, now: datetime, llm: LLM | None, cache: FixtureCa
         row.update(status="error", error="llm_missing_settings")
     except FixtureError as error:
         row.update(status="error", error=str(error))
+    except FixtureStateError as error:
+        row.update(
+            status="error", error=f"FixtureStateError:{error.reason}" if error.reason else "FixtureStateError"
+        )
     except LLMError as error:
         row.update(status="error", error=_error_code(str(error)))
     except OnboardError as error:
