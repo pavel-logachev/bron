@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import ForeignKey, String, select
+from sqlalchemy import JSON, ForeignKey, String, select
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
 from bron.core.booking import Booking, BookingStatus, _booking_lock, mark_paid
@@ -71,6 +71,15 @@ class PaymentRecord(Base):
     checked_at: Mapped[datetime | None] = mapped_column(default=None)
 
     booking: Mapped[Booking] = relationship()
+
+
+class PaymentReceiptSnapshot(Base):
+    """Чек при создании платежа. Отдельная таблица не меняет схему существующих платежей."""
+
+    __tablename__ = "payment_receipt_snapshots"
+
+    payment_id: Mapped[int] = mapped_column(ForeignKey("payments.id", ondelete="CASCADE"), primary_key=True)
+    receipt: Mapped[dict] = mapped_column(JSON)
 
 
 class Gateway(Protocol):
@@ -187,6 +196,7 @@ async def apply_status(s: Session, rec: PaymentRecord, yk: YkPayment, now: datet
 
 
 def _apply_status(s: Session, rec: PaymentRecord, yk: YkPayment, now: datetime) -> str:
+    was_paid = rec.status is PaymentStatus.SUCCEEDED
     rec.status = PaymentStatus(yk.status) if yk.status in PaymentStatus._value2member_map_ else rec.status
     rec.checked_at = to_db(now)
     b = rec.booking
@@ -194,6 +204,25 @@ def _apply_status(s: Session, rec: PaymentRecord, yk: YkPayment, now: datetime) 
     if rec.status is not PaymentStatus.SUCCEEDED:
         s.commit()
         return rec.status.value
+    # Читаем актуальный статус после сетевого запроса проверки платежа.
+    with s.no_autoflush:
+        s.refresh(b)
+        known_exception = s.scalar(
+            select(OwnerTask.kind)
+            .where(
+                OwnerTask.tenant_id == rec.tenant_id,
+                OwnerTask.booking_id == b.id,
+                OwnerTask.payment_id == rec.id,
+                OwnerTask.kind.in_((OwnerTaskKind.SUPERSEDED_PAYMENT, OwnerTaskKind.LATE_PAYMENT)),
+            )
+            .limit(1)
+        )
+    if known_exception is not None:
+        s.commit()
+        return "superseded_paid" if known_exception is OwnerTaskKind.SUPERSEDED_PAYMENT else "late_payment"
+    if b.status is BookingStatus.REFUNDED and was_paid:
+        s.commit()
+        return "paid"
     if yk.payment_method_id and rec.save_card:
         b.client.payment_method_id = yk.payment_method_id
     if rec.superseded:
@@ -212,7 +241,7 @@ def _apply_status(s: Session, rec: PaymentRecord, yk: YkPayment, now: datetime) 
     if b.status in (BookingStatus.PAID, BookingStatus.CANCEL_REQUESTED, BookingStatus.DONE):
         s.commit()
         return "paid"
-    if mark_paid(s, b, now):
+    if b.status not in (BookingStatus.CANCELLED, BookingStatus.REFUNDED) and mark_paid(s, b, now):
         tz = t.timezone if t else "Europe/Moscow"
         loc = from_db(b.start_at).astimezone(ZoneInfo(tz))
         notify_client(
@@ -305,23 +334,25 @@ async def get_or_create_link(
             save_payment_method="optional" if save_card else None,
         )
     except Transport:
-        s.add(
-            PaymentRecord(
-                tenant_id=booking.tenant_id,
-                booking_id=booking.id,
-                yk_payment_id=None,
-                amount_kop=booking.prepay_kop,
-                payment_mode=mode,
-                save_card=save_card,
-                created_at=to_db(now),
-            )
+        rec = PaymentRecord(
+            tenant_id=booking.tenant_id,
+            booking_id=booking.id,
+            yk_payment_id=None,
+            amount_kop=booking.prepay_kop,
+            payment_mode=mode,
+            save_card=save_card,
+            created_at=to_db(now),
         )
+        s.add(rec)
+        s.flush()
+        s.add(PaymentReceiptSnapshot(payment_id=rec.id, receipt=receipt))
         s.commit()
         return LinkResult("unknown", amount_kop=booking.prepay_kop, message=UNKNOWN_MESSAGE)
     except YooKassaError as e:
         s.rollback()
         raise PaymentError(e.code, "ЮKassa отклонила платеж: " + e.description) from e
-    _record(s, booking, yk, mode, now, save_card)
+    rec = _record(s, booking, yk, mode, now, save_card)
+    s.add(PaymentReceiptSnapshot(payment_id=rec.id, receipt=receipt))
     s.commit()
     return LinkResult("link", url=yk.confirmation_url, amount_kop=yk.amount_kop)
 

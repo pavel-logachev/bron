@@ -29,6 +29,7 @@ from bron.core.booking import (
 from bron.core.journal import Conversation, OwnerTask, OwnerTaskKind
 from bron.core.models import Client, Service, Tenant
 from bron.core.pricing import prepay_amount
+from bron.core.refunds import request_cancel
 from bron.core.timeutil import from_db, to_db
 from bron.core.waitlist import join_waitlist as enqueue
 
@@ -390,19 +391,9 @@ async def cancel(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         if b is None:
             return {"error": "Активной брони нет"}
         try:
-            cancel_hold(s, b, ctx.now())
+            request_cancel(s, b, ctx.now())
         except BookingError as e:
             return {"error": e.message}
-        if b.status is BookingStatus.CANCEL_REQUESTED:
-            s.add(
-                OwnerTask(
-                    tenant_id=t.id,
-                    kind=OwnerTaskKind.REFUND_REQUEST,
-                    booking_id=b.id,
-                    text=f"Клиент просит отменить оплаченную запись {local_label(from_db(b.start_at), t.timezone)}",
-                    created_at=to_db(ctx.now()),
-                )
-            )
         s.commit()
         return {
             "ok": True,
