@@ -32,6 +32,7 @@
 .task-actions .btn { width: 100%; }
 @media (min-width: 600px) { .task-actions { display: flex; flex-wrap: wrap; } .task-actions .btn { width: auto; } .task-actions .amount { width: 160px; } }
 .empty { color: var(--muted); padding: 6px 0; }
+.refund-help { margin: 0; }
 
 .btn { border: 0; border-radius: 12px; padding: 10px 16px; font-weight: 700; cursor: pointer; background: var(--accent); color: var(--accent-ink); }
 .btn:hover, .btn:focus-visible { filter: brightness(1.08); }
@@ -66,16 +67,31 @@
 .steps-log .mcp .src { color: var(--accent); font-weight: 600; }
 .steps-log code { font-size: .78rem; }
 
-.rec-controls { display: flex; gap: 8px; }
+.rec-controls { display: flex; flex-wrap: wrap; gap: 8px; max-width: 100%; }
 .rec-sum { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 8px 0; }
 .rec-sum b { font-variant-numeric: tabular-nums; }
-.rec-table { width: 100%; border-collapse: collapse; font-size: .9rem; }
+.rec-table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: .9rem; }
+.rec-table th:nth-child(1) { width: 9%; }
+.rec-table th:nth-child(2) { width: 12%; }
+.rec-table th:nth-child(3) { width: 9%; }
+.rec-table th:nth-child(4) { width: 19%; }
+.rec-table th:nth-child(5) { width: 18%; }
 .rec-table th { text-align: left; color: var(--muted); font-weight: 400; font-size: .82rem; padding: 6px 8px 6px 0; }
-.rec-table td { border-top: 1px solid var(--line); padding: 8px 8px 8px 0; vertical-align: top; }
+.rec-table td { border-top: 1px solid var(--line); padding: 8px 8px 8px 0; vertical-align: top; overflow-wrap: anywhere; }
 .rec-table tr.issue td { background: #fff7f5; }
 .rec-table .num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; padding-right: 16px; }
 .rec-table .flag { color: #a12828; font-size: .84rem; }
-.rec-wrap { overflow-x: auto; }
+.rec-heading { font-size: 1rem; margin: 16px 0 6px; }
+.rec-other { margin-top: 12px; }
+.rec-other summary { cursor: pointer; padding: 10px 0; }
+.rec-cards { display: none; }
+@media (max-width: 680px) {
+  .rec-table { display: none; }
+  .rec-cards { display: grid; gap: 8px; list-style: none; padding: 0; margin: 0; }
+  .rec-card { display: grid; gap: 4px; border: 1px solid var(--line); border-radius: 12px; padding: 12px; overflow-wrap: anywhere; }
+  .rec-card-title { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 8px; }
+}
+#rec .flag { color: #a12828; }
 
 .connect dl { margin: 0; display: grid; gap: 4px; }
 .connect dt { color: var(--muted); font-size: .86rem; margin-top: 6px; }

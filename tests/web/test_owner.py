@@ -1,19 +1,22 @@
+import asyncio
 from datetime import datetime
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from bron.config import Settings
 from bron.core.booking import Booking, BookingStatus, Channel, hold_slot
-from bron.core.journal import OwnerTask
+from bron.core.journal import OwnerTask, OwnerTaskKind
 from bron.core.models import Tenant
-from bron.core.payments import get_or_create_link, poll_payments
+from bron.core.payments import PaymentRecord, get_or_create_link, poll_payments
 from bron.core.refunds import request_cancel
 from bron.core.slots import to_utc
 from bron.core.timeutil import utcnow
 from bron.main import create_app
 from bron.seed import seed_yulia
+from bron.yookassa.models import Payment
 from tests.conftest import add_client
 from tests.core.test_refunds import RefundGateway
 
@@ -78,7 +81,7 @@ async def test_owner_refund_only_by_button(owner) -> None:
     h = {"X-Owner-Key": key}
     state = c.get("/api/owner/yulia/state", headers=h).json()
     task = state["tasks"][0]
-    assert task["kind"] == "refund_request" and task["refundable_rub"] == 1050
+    assert task["kind"] == "refund_request" and task["refund"]["amount_kop"] == 105_000
     assert state["bookings"][0]["status"] == "cancel_requested"
     r = c.post(f"/api/owner/yulia/tasks/{task['id']}/refund", json={"amount_rub": 2000}, headers=h)
     assert r.status_code == 409  # больше оплаченного нельзя
@@ -87,6 +90,83 @@ async def test_owner_refund_only_by_button(owner) -> None:
     assert r.json()["amount"] == "1 050 ₽"
     with services.factory() as s:
         assert s.get(Booking, booking_id) is not None
+
+
+@pytest.mark.parametrize(
+    "kind", [OwnerTaskKind.REFUND_REQUEST, OwnerTaskKind.LATE_PAYMENT, OwnerTaskKind.SUPERSEDED_PAYMENT]
+)
+async def test_money_task_can_refund_exact_kopecks_only_on_owner_request(owner, kind) -> None:
+    c, services, gw, key = owner
+    booking_id = await _paid_and_cancelled(services, gw)
+    with services.factory() as s:
+        task = s.scalars(select(OwnerTask)).one()
+        task.kind = kind
+        rec = s.get(PaymentRecord, task.payment_id)
+        rec.amount_kop = 75
+        if kind is OwnerTaskKind.SUPERSEDED_PAYMENT:
+            rec.superseded = True
+        s.commit()
+        task_id, payment_id = task.id, rec.id
+    h = {"X-Owner-Key": key}
+    [task] = c.get("/api/owner/yulia/state", headers=h).json()["tasks"]
+    assert task["refund"] == {"payment_id": payment_id, "amount_kop": 75, "amount": "0,75 ₽"}
+    assert not gw.refund_calls
+    path = f"/api/owner/yulia/tasks/{task_id}/refund"
+    body = {"payment_id": payment_id, "amount_kop": 75, "expected_remaining_kop": 75}
+    assert c.post(path, json=body).status_code == 403
+    assert c.post(path, json={**body, "payment_id": payment_id + 1}, headers=h).status_code == 409
+    assert c.post(path, json={**body, "expected_remaining_kop": 100}, headers=h).status_code == 409
+    assert not gw.refund_calls
+    assert c.post(path, json=body, headers=h).json()["status"] == "succeeded"
+    assert c.post(path, json=body, headers=h).status_code == 404
+    assert [r["amount_kop"] for r in gw.refund_calls] == [75]
+    if kind is not OwnerTaskKind.REFUND_REQUEST:
+        with services.factory() as s:
+            assert s.get(Booking, booking_id).status is BookingStatus.CANCEL_REQUESTED
+
+
+async def test_task_refund_does_not_repeat_while_yookassa_waits(owner) -> None:
+    c, services, gw, key = owner
+    await _paid_and_cancelled(services, gw)
+    gw.resume_create = asyncio.Event()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=c.app), base_url="http://test", headers={"X-Owner-Key": key}
+    ) as api:
+        [task] = (await api.get("/api/owner/yulia/state")).json()["tasks"]
+        refund = task["refund"]
+        path = f"/api/owner/yulia/tasks/{task['id']}/refund"
+        payload = {
+            "payment_id": refund["payment_id"],
+            "amount_kop": 55,
+            "expected_remaining_kop": refund["amount_kop"],
+        }
+        first = asyncio.create_task(api.post(path, json=payload))
+        try:
+            await asyncio.wait_for(gw.create_started.wait(), timeout=3)
+            assert (await api.post(path, json=payload)).status_code == 409
+        finally:
+            gw.resume_create.set()
+            outcome = await first
+        assert outcome.json()["status"] == "succeeded"
+        assert [r["amount_kop"] for r in gw.refund_calls] == [55]
+
+
+async def test_reconcile_prioritizes_money_issues_and_excludes_unpaid(owner) -> None:
+    c, services, gw, key = owner
+    await _paid_and_cancelled(services, gw)
+    now = utcnow()
+    gw.payments["pay-0001"] = Payment("pay-0001", "succeeded", 104_999, created_at=now)
+    gw.payments["unlinked"] = Payment("unlinked", "succeeded", 7800, created_at=now)
+    for status in ("pending", "canceled", "waiting_for_capture"):
+        gw.payments[status] = Payment(status, status, 5600, created_at=now)
+    response = c.get("/api/owner/yulia/reconcile", headers={"X-Owner-Key": key})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["issues"] == 2
+    assert all(row["flags"] for row in data["rows"][:2])
+    assert {row["status"] for row in data["rows"][2:]} == {"pending", "canceled", "waiting_for_capture"}
+    assert not any(row["flags"] for row in data["rows"][2:])
+    assert data["received"] == "1 127,99 ₽"
 
 
 def test_dismiss_and_foreign_task(owner) -> None:

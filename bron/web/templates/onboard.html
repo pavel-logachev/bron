@@ -51,11 +51,19 @@
         </div>
       </div>
 
-      <div class="shop">
-        <label class="field-label" for="yk-token">Токен MCP вашего магазина ЮKassa</label>
+      <details class="shop" id="shop-setup">
+        <summary>Подключить свой магазин ЮKassa</summary>
+        <ol class="shop-steps">
+          <li>В личном кабинете ЮKassa выберите свой магазин. Для реальных оплат используйте рабочий магазин, не тестовый.</li>
+          <li>Откройте «Интеграция → Доступы к магазину», найдите блок «Токены для MCP-сервера». Укажите описание и срок действия токена и подтвердите выпуск.</li>
+          <li>Скопируйте токен сразу: ЮKassa покажет его только один раз. Вставьте его в поле ниже.</li>
+        </ol>
+        <p class="small"><a href="https://yookassa.ru/developers/payment-acceptance/integration-scenarios/mcp-server/quick-start" target="_blank" rel="noopener">Официальная инструкция ЮKassa</a>. Если блока с токенами нет, сверьтесь с разделом «Выпустите токен»: доступ может зависеть от настроек отправки чеков. Не отключайте чеки ради подключения. Перед публикацией страницы проверьте прием оплаты и выдачу чека.</p>
+        <label class="field-label" for="yk-token">Токен MCP</label>
         <input id="yk-token" class="input" type="password" maxlength="500" autocomplete="off" spellcheck="false" aria-describedby="yk-token-help">
-        <p class="muted small" id="yk-token-help">ЮKassa выдает его при подключении MCP-сервера к магазину. Проверим токен запросом в ЮKassa и сохраним в зашифрованном виде. Без токена бизнес подключится к демо-магазину стенда.</p>
-      </div>
+        <p class="muted small" id="yk-token-help">«Бронь» проверит токен в ЮKassa и сохранит его в зашифрованном виде.</p>
+      </details>
+      <p class="muted small shop-mode" id="shop-mode">Без токена оплаты будут идти в демо-магазин, не в ваш.</p>
 
       <div class="schedule">
         <span class="field-label">Рабочие дни и часы</span>
@@ -66,13 +74,20 @@
         </div>
       </div>
 
+      <div class="schedule">
+        <label class="field-label" for="masters">Число мастеров</label>
+        <input id="masters" class="input short" type="number" min="1" max="10" step="1" required inputmode="numeric" aria-describedby="masters-help">
+        <p class="muted small shop-mode" id="masters-help">Столько клиентов можно записать на одно время. У всех мастеров пока общий график.</p>
+      </div>
+
       <div class="notes" id="global-notes" hidden></div>
 
       <h2 class="sub">Услуги <span class="muted" id="svc-count"></span></h2>
+      <p class="muted small shop-mode" id="duration-help">Укажите длительность с шагом 5 минут.</p>
       <div class="svc-list" id="svc-list"></div>
 
       <div class="actions">
-        <button class="btn" id="create" type="button">Запустить запись</button>
+        <button class="btn" id="create" type="button">Запустить в тестовом режиме</button>
         <button class="btn ghost" id="back" type="button">Изменить прайс</button>
         <span class="muted" id="create-state" aria-live="polite"></span>
       </div>
@@ -80,18 +95,24 @@
 
     <section class="card" id="step3" hidden>
       <p class="done-title" id="done-title"></p>
+      <div class="demo-notice" id="demo-notice" hidden>
+        <strong>Тестовый режим: оплаты идут в демо-магазин, в ваш магазин деньги не поступят</strong>
+        <p>Чтобы принимать оплату, выпустите токен своего магазина ЮKassa и вставьте его на шаге проверки. Мастер создаст новую страницу записи. Тестовые записи не перенесутся.</p>
+        <button class="btn ghost" id="connect-shop" type="button">Подключить свой магазин</button>
+      </div>
+      <p class="muted small" id="shop-note" hidden>Токен вашего магазина принят. Прежде чем отправить ссылку клиентам, проверьте оплату и выдачу чека.</p>
+      <div class="actions done-actions">
+        <a class="btn" id="open-owner" target="_blank" rel="noopener noreferrer">Открыть кабинет</a>
+        <a class="btn ghost" id="open-page" target="_blank" rel="noopener">Открыть страницу записи</a>
+      </div>
       <dl class="links">
         <dt>Страница записи для клиентов</dt>
         <dd><a id="l-page" target="_blank" rel="noopener"></a></dd>
         <dt>MCP для ИИ-помощников покупателей</dt>
         <dd><code id="l-mcp"></code> <button class="copy" type="button" data-copy="l-mcp">Копировать</button></dd>
         <dt>Кабинет владельца</dt>
-        <dd><code id="l-owner"></code> <button class="copy" type="button" data-copy="l-owner">Копировать</button></dd>
+        <dd><button class="copy" type="button" data-copy="open-owner">Копировать закрытую ссылку</button></dd>
       </dl>
-      <p class="muted small" id="shop-note"></p>
-      <div class="actions">
-        <a class="btn" id="open-page" target="_blank" rel="noopener">Открыть страницу записи</a>
-      </div>
     </section>
   </div>
   <script src="/static/onboard.js"></script>

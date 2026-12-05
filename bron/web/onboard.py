@@ -87,7 +87,7 @@ async def onboard_create(request: Request, body: CreateIn) -> dict[str, Any]:
             work_days=list(raw.get("work_days") or []),
             work_start=str(raw.get("work_start") or ""),
             work_end=str(raw.get("work_end") or ""),
-            masters=int(raw.get("masters") or 1),
+            masters=raw.get("masters", 1),
         )
         with services.factory() as s:
             t = create_tenant(s, draft, name=body.name, address=body.address, yookassa_token_enc=token_enc)

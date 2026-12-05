@@ -36,7 +36,17 @@
 .btn.ghost { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
 
 .shop { margin-top: 12px; }
+.shop:not([open]) > :not(summary) { display: none; }
+.shop summary { cursor: pointer; font-weight: 600; padding: 10px 0; }
 .shop p { margin: 6px 0 0; }
+.shop .field-label { margin-top: 12px; }
+.shop-steps { margin: 0; padding-left: 22px; }
+.shop-steps li + li { margin-top: 4px; }
+.shop-mode { margin: 4px 0 0; }
+#duration-help { margin-bottom: 8px; }
+.demo-notice { background: var(--wait-soft); color: var(--wait); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+.demo-notice p { margin: 8px 0 12px; }
+.done-actions { margin-bottom: 6px; }
 .grid2 { display: grid; grid-template-columns: 1fr; gap: 12px; }
 @media (min-width: 720px) { .grid2 { grid-template-columns: 1fr 1fr; } }
 
@@ -46,7 +56,7 @@
   height: 44px; padding: 0; border-radius: 10px; border: 1px solid #d6ccc9; background: #fff; cursor: pointer; color: var(--ink);
 }
 .days button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
-.hours { display: flex; gap: 16px; margin-top: 10px; align-items: center; }
+.hours { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 10px; align-items: center; }
 .hours label { display: flex; gap: 6px; align-items: center; color: var(--muted); }
 
 .notes { margin-top: 14px; background: var(--wait-soft); color: var(--wait); border-radius: 12px; padding: 10px 14px; font-size: .9rem; }

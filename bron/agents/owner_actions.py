@@ -36,7 +36,7 @@ from bron.core.journal import (
 from bron.core.journal import (
     OwnerProposalStatus as Status,
 )
-from bron.core.models import Staff, Tenant, TimeOff
+from bron.core.models import Staff, Tenant, TimeOff, WorkingHours
 from bron.core.payments import PaymentPurpose, PaymentRecord
 from bron.core.refunds import RefundError, RefundStatus, _booking_payments, refund_payment, refund_remaining
 from bron.core.timeutil import from_db, to_db
@@ -122,17 +122,36 @@ def _booking_label(b: Booking, tz: str) -> str:
     return f"запись №{b.id}: {b.client.name or 'без имени'}, {b.service.name}, {local_label(from_db(b.start_at), tz)}"
 
 
-def _interval(args: dict, tz: str) -> tuple[date, datetime, datetime]:
+def _closing_time(s: Session, staff_ids: list[int], day: date) -> time | None:
+    hours = s.scalars(
+        select(WorkingHours.end).where(
+            WorkingHours.staff_id.in_(staff_ids), WorkingHours.weekday == day.weekday()
+        )
+    )
+    return max(hours, default=None)
+
+
+def _interval(s: Session, args: dict, tz: str, staff_ids: list[int]) -> tuple[date, datetime, datetime]:
     try:
-        raw_day, raw_start, raw_end = (str(args[k]) for k in ("date", "time_from", "time_to"))
-        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_day) or not all(
-            re.fullmatch(r"\d{2}:\d{2}", x) for x in (raw_start, raw_end)
-        ):
+        raw_day, raw_start = (str(args[k]) for k in ("date", "time_from"))
+        raw_end = args.get("time_to")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_day) or not re.fullmatch(r"\d{2}:\d{2}", raw_start):
             raise ValueError
         day = date.fromisoformat(raw_day)
         zone = ZoneInfo(tz)
-        start = datetime.combine(day, time.fromisoformat(raw_start), zone)
-        end = datetime.combine(day, time.fromisoformat(raw_end), zone)
+        start_time = time.fromisoformat(raw_start)
+        if raw_end is None:
+            end_time = _closing_time(s, staff_ids, day)
+            if end_time is None or end_time <= start_time:
+                raise ToolInputError(
+                    f"{day_label(day)} после {start_time:%H:%M} нет рабочего времени для закрытия"
+                )
+        else:
+            if not re.fullmatch(r"\d{2}:\d{2}", str(raw_end)):
+                raise ValueError
+            end_time = time.fromisoformat(raw_end)
+        start = datetime.combine(day, start_time, zone)
+        end = datetime.combine(day, end_time, zone)
         for dt in (start, end):
             if dt.replace(fold=1).utcoffset() != dt.utcoffset():
                 raise ValueError
@@ -148,17 +167,19 @@ def _interval(args: dict, tz: str) -> tuple[date, datetime, datetime]:
 async def propose_time_off(ctx: ToolContext, args: dict) -> dict:
     with ctx.factory() as s:
         t = s.get(Tenant, ctx.tenant_id)
-        day, start, end = _interval(args, t.timezone)
-        now = ctx.now()
-        if end <= now:
-            raise ToolInputError("Этот интервал уже прошел")
         staff_ids = _staff_ids(s, t.id)
         if not staff_ids:
             raise ToolInputError("Нет действующих мастеров")
+        day, start, end = _interval(s, args, t.timezone, staff_ids)
+        now = ctx.now()
+        if end <= now:
+            raise ToolInputError("Этот интервал уже прошел")
         start_db, end_db = to_db(start), to_db(end)
         conflicts = _overlaps(s, t.id, staff_ids, start_db, end_db, now)
         reason = tidy(str(args.get("reason") or "Занято по решению владельца").strip()[:300])
-        summary = f"Закрыть {day_label(day)} с {start:%H:%M} до {end:%H:%M} для всех мастеров."
+        until_close = args.get("time_to") is None
+        suffix = " (до конца рабочего дня)" if until_close else ""
+        summary = f"Закрыть {day_label(day)} с {start:%H:%M} до {end:%H:%M}{suffix} для всех мастеров."
         if conflicts:
             summary += (
                 " Нужно будет перенести: " + "; ".join(_booking_label(b, t.timezone) for b in conflicts) + "."
@@ -174,6 +195,7 @@ async def propose_time_off(ctx: ToolContext, args: dict) -> dict:
                 "end": end_db.isoformat(),
                 "staff_ids": staff_ids,
                 "reason": reason,
+                "until_close": until_close,
             },
             summary,
         )
@@ -187,6 +209,9 @@ def _apply_time_off(s: Session, p: OwnerProposal, now: datetime) -> str:
     if staff_ids != p.payload["staff_ids"]:
         raise ToolInputError("Список мастеров изменился. Попросите подготовить новое предложение")
     t = s.get(Tenant, p.tenant_id)
+    local_end = from_db(end).astimezone(ZoneInfo(t.timezone))
+    if p.payload.get("until_close") and _closing_time(s, staff_ids, local_end.date()) != local_end.time():
+        raise ToolInputError("График изменился. Попросите подготовить новое предложение")
     conflicts = _overlaps(s, p.tenant_id, staff_ids, start, end, now)
     for sid in staff_ids:
         s.add(
@@ -204,7 +229,6 @@ def _apply_time_off(s: Session, p: OwnerProposal, now: datetime) -> str:
                 created_at=to_db(now),
             )
         )
-    local_end = from_db(end).astimezone(ZoneInfo(t.timezone))
     result = f"Время закрыто: {local_label(from_db(start), t.timezone)}–{local_end:%H:%M}."
     if conflicts:
         result += " Созданы задачи на перенос: " + ", ".join(f"№{b.id}" for b in conflicts) + "."
@@ -452,9 +476,12 @@ PROPOSAL_SCHEMAS = [
         {
             "date": {"type": "string", "description": "Местная дата YYYY-MM-DD"},
             "time_from": {"type": "string", "description": "Местное время HH:MM"},
-            "time_to": {"type": "string", "description": "Местное время HH:MM"},
+            "time_to": {
+                "type": "string",
+                "description": "Местное время HH:MM. Если сказано «после» или «до конца рабочего дня», не передавай: код найдет конец смены",
+            },
             "reason": {"type": "string"},
         },
-        ["date", "time_from", "time_to"],
+        ["date", "time_from"],
     ),
 ]
