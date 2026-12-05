@@ -78,6 +78,7 @@
           <a class="pay" id="b-pay" target="_blank" rel="noopener" hidden>Оплатить</a>
         </div>
 
+        <div class="chips" id="offer-chips" aria-label="Свободное время" hidden></div>
         <div class="chips" id="chips">
           {% for s in chips %}
           <button type="button" data-ask="Хочу записаться на {{ s.name }} в ближайшие дни">{{ s.name }}</button>

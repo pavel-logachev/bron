@@ -214,3 +214,38 @@ def test_hidden_attribute_beats_class_display(client) -> None:
     c, _ = client
     css = c.get("/static/style.css").text
     assert "[hidden] { display: none !important; }" in css
+
+
+def test_only_last_reply_keeps_slot_buttons(client) -> None:
+    from bron.core.journal import Conversation
+    from bron.core.models import Tenant
+    from bron.core.timeutil import utcnow
+
+    c, app = client
+    offer = {"start": "2026-12-10T15:00", "label": "четверг, 10 декабря, 15:00", "service": "Классика"}
+    with app.state.services.factory() as s:
+        t = s.query(Tenant).one()
+        s.add(
+            Conversation(
+                tenant_id=t.id,
+                channel="chat",
+                external_id="o" * 16,
+                messages=[
+                    {"role": "user", "content": "классика в четверг"},
+                    {"role": "assistant", "content": "Есть 15:00", "offers": [offer]},
+                    {"role": "user", "content": "а в пятницу?"},
+                    {
+                        "role": "assistant",
+                        "content": "Есть 12:00",
+                        "offers": [{**offer, "start": "2026-12-11T12:00"}],
+                    },
+                ],
+                created_at=utcnow(),
+                updated_at=utcnow(),
+            )
+        )
+        s.commit()
+    history = c.get("/api/t/yulia/booking", params={"session": "o" * 16}).json()["history"]
+    assert "offers" not in history[1]
+    assert history[-1]["offers"][0]["start"] == "2026-12-11T12:00"
+    assert 'id="offer-chips"' in c.get("/t/yulia").text

@@ -150,7 +150,13 @@ def visible_history(
             text = URL_RE.sub(replace_link, text).strip()
             if not text:
                 text = "Оплата доступна по кнопке в карточке."
-        history.append({"role": role, "text": text})
+        item = {"role": role, "text": text}
+        if role == "assistant" and message.get("offers"):
+            item["offers"] = message["offers"]
+        history.append(item)
+    # Кнопки окон – только у последнего ответа: старые предложения могли устареть.
+    for item in history[:-1]:
+        item.pop("offers", None)
     return history
 
 
