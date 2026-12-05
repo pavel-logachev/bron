@@ -106,6 +106,12 @@ def payment_tools(gw_for: Callable[[int], Gateway]) -> tuple[dict, list]:
                 out["note"] = (
                     "Ссылку отправьте клиенту целиком. Оплата на форме ЮKassa, чек придет на контакт клиента."
                 )
+                if not balance and ctx.channel in (Channel.CHAT, Channel.TELEGRAM):
+                    rec = active_payment(s, b.id, PaymentPurpose.PREPAY)
+                    # Предложение сохранить карту – отдельной строкой и только пока карта не сохранена.
+                    out["save_card_offer"] = (
+                        rec is not None and not rec.save_card and b.client.saved_card_consent_at is None
+                    )
             if r.message:
                 out["message"] = r.message
             return out

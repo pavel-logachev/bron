@@ -6,11 +6,15 @@
 
   const $ = (id) => document.getElementById(id);
   const messages = $("messages");
+  const greeting = messages.firstElementChild;
   const form = $("composer");
   const input = $("text");
   const send = $("send");
   let busy = false;
   let poll = null;
+  let turn = 0;
+  let lastStatus = null;
+  let historySnapshot = null;
 
   const STATUS = {
     hold: ["Ждет оплаты", ""],
@@ -40,72 +44,89 @@
 
   // Сумма и знак рубля, число и единица не разрываются переносом.
   const tidy = (text) => text.replace(/(\d) (?=[\d₽])/g, "$1\u00a0").replace(/(\d) (мин|минут|ч|час)(?![а-яё])/g, "$1\u00a0$2");
+  const scrollToLatest = () => { messages.scrollTop = messages.scrollHeight; };
 
   function add(text, who) {
-    text = tidy(text);
     const el = document.createElement("div");
     el.className = `msg ${who}`;
-    el.append(...linkify(text));
+    el.append(...linkify(tidy(text)));
     messages.appendChild(el);
-    messages.scrollTop = messages.scrollHeight;
     return el;
   }
 
   function showBooking(b) {
     const box = $("booking");
-    if (!b) { box.hidden = true; return; }
-    box.hidden = false;
+    const onHold = b?.status === "hold";
+    $("chips").hidden = onHold;
+    $("hold-chips").hidden = !onHold;
+    box.hidden = !b;
+    if (onHold && !poll) poll = setInterval(refresh, 5000);
+    if (!onHold && poll) { clearInterval(poll); poll = null; }
+    if (!b) return;
+
     $("b-title").textContent = b.service;
     $("b-time").textContent = tidy(b.label).replace(/(\d+) (?=[а-я]+,)/, "$1\u00a0");
     const [label, cls] = STATUS[b.status] || [b.status, ""];
     const badge = $("b-status");
     badge.textContent = label;
     badge.className = `badge ${cls}`;
-    $("b-money").textContent = /^0\D/.test(b.pay_on_site)
-      ? `Оплата ${b.prepay} при записи, на месте ничего не доплачивать`
-      : `Предоплата ${b.prepay}, на месте ${b.pay_on_site}`;
+    const money = $("b-money");
+    const showsPrice = onHold || b.status === "paid";
+    const balance = /^0\D/.test(b.pay_on_site) ? "Доплачивать не нужно" : `На месте: ${b.pay_on_site}`;
+    money.textContent = tidy(b.payment_note || (showsPrice ? `Цена услуги: ${b.price}. ${balance}.` : ""));
+    money.hidden = !money.textContent;
     const hold = $("b-hold");
-    hold.hidden = !(b.status === "hold" && b.hold_until);
-    hold.textContent = hold.hidden ? "" : `Окно держим до ${b.hold_until}, без оплаты бронь снимется`;
+    hold.hidden = !onHold || !b.hold_message;
+    hold.textContent = hold.hidden ? "" : tidy(b.hold_message);
     const pay = $("b-pay");
-    if (b.status === "hold" && b.payment_url) {
-      pay.hidden = false; pay.href = b.payment_url; pay.textContent = `Оплатить ${b.prepay}`;
+    pay.hidden = !b.payment_url;
+    if (pay.hidden) {
+      pay.removeAttribute("href");
     } else {
-      pay.hidden = true;
+      pay.href = b.payment_url;
+      pay.textContent = tidy(`Оплатить ${b.payment_amount}`);
     }
-    if (b.status === "hold" && !poll) poll = setInterval(refresh, 5000);
-    if (b.status !== "hold" && poll) { clearInterval(poll); poll = null; }
   }
 
-  let lastStatus = null;
-  let restored = false;
-  let shown = 0;
+  function showState({booking, history}, afterAsk = false) {
+    const first = historySnapshot === null;
+    const nearEnd = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 24;
+    showBooking(booking);
+    const snapshot = JSON.stringify(history);
+    if (afterAsk || snapshot !== historySnapshot) {
+      const previousTop = messages.scrollTop;
+      messages.replaceChildren(greeting);
+      for (const m of history) add(m.text, m.role === "user" ? "me" : "bot");
+      if (!nearEnd && !afterAsk && !first) messages.scrollTop = previousTop;
+      historySnapshot = snapshot;
+    }
+    if (lastStatus === "hold" && booking?.status === "expired") {
+      add("Время брони вышло, окно освободилось. Напишите – подберу новое.", "bot");
+    }
+    lastStatus = booking?.status;
+    if (first || nearEnd || afterAsk) scrollToLatest();
+    if (first && history.length) form.scrollIntoView({block: "nearest"});
+  }
+
   async function refresh() {
     if (busy) return;
+    const requestTurn = turn;
     try {
       const r = await fetch(`/api/t/${slug}/booking?session=${encodeURIComponent(sid)}`);
+      if (!r.ok) return;
       const data = await r.json();
-      const b = data.booking;
-      if (!restored) {
-        for (const m of data.history || []) add(m.text, m.role === "user" ? "me" : "bot");
-        shown = (data.history || []).length;
-        restored = true;
-      }
-      const fresh = (data.history || []).slice(shown);
-      if (restored) for (const m of fresh) add(m.text, m.role === "user" ? "me" : "bot");
-      shown = (data.history || []).length;
-      if (b && lastStatus === "hold" && b.status === "expired") add("Время брони вышло, окно освободилось. Напишите – подберу новое.", "bot");
-      lastStatus = b ? b.status : null;
-      showBooking(b);
+      if (!busy && requestTurn === turn) showState(data);
     } catch (_) { /* сеть восстановится на следующем опросе */ }
   }
 
   async function ask(text) {
     if (busy || !text.trim()) return;
+    turn++;
     busy = true; send.disabled = true;
     add(text, "me");
     input.value = ""; input.style.height = "";
     const typing = add("Печатает", "bot typing");
+    scrollToLatest();
     try {
       const r = await fetch(`/api/t/${slug}/chat`, {
         method: "POST",
@@ -113,15 +134,11 @@
         body: JSON.stringify({session: sid, text}),
       });
       if (!r.ok) throw new Error(String(r.status));
-      const data = await r.json();
-      typing.remove();
-      add(data.reply, "bot");
-      shown = data.history_len;
-      lastStatus = data.booking ? data.booking.status : lastStatus;
-      showBooking(data.booking);
-    } catch (e) {
+      showState(await r.json(), true);
+    } catch (_) {
       typing.remove();
       add("Связь прервалась. Повторите, пожалуйста, сообщение.", "bot");
+      scrollToLatest();
     } finally {
       busy = false; send.disabled = false; input.focus();
     }
@@ -136,15 +153,35 @@
     input.style.height = `${Math.min(input.scrollHeight + 2, 140)}px`;
     input.style.overflowY = input.scrollHeight > 140 ? "auto" : "hidden";
   });
-  document.querySelectorAll("[data-ask]").forEach((b) => b.addEventListener("click", () => {
-    ask(b.dataset.ask);
-    document.querySelector(".info").classList.remove("open");
-  }));
-  const toggle = document.querySelector(".price-toggle");
-  toggle.addEventListener("click", () => {
-    const info = document.querySelector(".info");
-    info.classList.toggle("open");
-    toggle.setAttribute("aria-expanded", info.classList.contains("open"));
+
+  const policy = $("booking-policy");
+  const policyChip = $("show-policy");
+  policy.addEventListener("toggle", () => {
+    policyChip.setAttribute("aria-expanded", String(policy.open));
+    scrollToLatest();
   });
+  policyChip.addEventListener("click", () => {
+    policy.open = true;
+    policy.querySelector("summary").focus();
+  });
+
+  const desktop = matchMedia("(min-width: 900px)");
+  const prices = $("prices");
+  const toggle = document.querySelector(".price-toggle");
+  function setPrices(open) {
+    prices.classList.toggle("open", open);
+    toggle.setAttribute("aria-expanded", String(open));
+  }
+  setPrices(desktop.matches);
+  desktop.addEventListener("change", (e) => setPrices(e.matches));
+  toggle.addEventListener("click", () => setPrices(!prices.classList.contains("open")));
+  $("close-prices").addEventListener("click", () => {
+    setPrices(false);
+    toggle.focus();
+  });
+  document.querySelectorAll("[data-ask]").forEach((b) => b.addEventListener("click", () => {
+    if (!desktop.matches) setPrices(false);
+    ask(b.dataset.ask);
+  }));
   refresh();
 })();

@@ -34,13 +34,94 @@ def test_chat_roundtrip_with_scripted_agent(client, monkeypatch) -> None:
     monkeypatch.setattr(routes, "agent_of", lambda services: ClientAgent(llm, None))
     r = c.post("/api/t/yulia/chat", json={"session": "s" * 16, "text": "сколько стоит 2D?"})
     assert r.status_code == 200
-    assert r.json() == {"reply": "2D стоит 3 500 ₽", "booking": None, "history_len": 2}
+    result = r.json()
+    assert result["reply"] == "2D стоит 3 500 ₽" and result["history_len"] == 2
     state = c.get("/api/t/yulia/booking", params={"session": "s" * 16}).json()
-    assert state["booking"] is None
-    assert state["history"] == [
-        {"role": "user", "text": "сколько стоит 2D?"},
-        {"role": "assistant", "text": "2D стоит 3 500 ₽"},
-    ]
+    assert state["booking"] is None and result["booking"] is None
+    assert (
+        result["history"]
+        == state["history"]
+        == [
+            {"role": "user", "text": "сколько стоит 2D?"},
+            {"role": "assistant", "text": "2D стоит 3 500 ₽"},
+        ]
+    )
+
+
+def test_booking_terms_show_the_business_policy_before_payment(client) -> None:
+    from sqlalchemy import select
+
+    from bron.core.models import Tenant
+
+    c, app = client
+    with app.state.services.factory() as s:
+        tenant = s.scalars(select(Tenant).where(Tenant.slug == "yulia")).one()
+        tenant.policy = "При отмене за 48 часов предоплату вернем."
+        s.commit()
+    page = c.get("/t/yulia").text
+    assert "Условия записи" in page
+    assert "При отмене за 48 часов предоплату вернем." in page
+
+
+def test_unpaid_booking_has_one_checkout_after_move_and_no_checkout_after_cancel(client, monkeypatch):
+    from bron.agents.payment_tools import payment_tools
+    from tests.agents.test_client_agent import NOW
+    from tests.core.test_payments import FakeGateway
+
+    c, _ = client
+    gw = FakeGateway()
+    tools, schemas = payment_tools(lambda _tid: gw)
+    llm = ScriptedLLM(
+        [
+            [
+                ("set_contact", {"phone": "89100001122"}),
+                ("hold_slot", {"service_id": 3, "start": "2026-12-06T14:00"}),
+            ],
+            [("get_payment_link", {})],
+            "Записала вас. https://yoomoney.ru/checkout/1",
+        ]
+    )
+    monkeypatch.setattr(routes, "utcnow", lambda: NOW)
+    monkeypatch.setattr(routes, "agent_of", lambda _services: ClientAgent(llm, None, tools, schemas))
+    session = "s" * 16
+
+    def ask(text):
+        r = c.post("/api/t/yulia/chat", json={"session": session, "text": text})
+        assert r.status_code == 200
+        return r.json()
+
+    held = ask("Подтверждаю 2D на 14:00, Оля, 89100001122")
+    url = held["booking"]["payment_url"]
+    assert held["booking"]["hold_message"] == (
+        "Держу для вас время до 12:15. Запись подтвердится после предоплаты 1 050 ₽."
+    )
+    assert "Записала" not in held["reply"] and url not in held["reply"]
+    assert "Запись подтвердится после предоплаты" in held["reply"]
+
+    llm.script = [[("reschedule_booking", {"start": "2026-12-06T14:30"})], "Держу новое время."]
+    moved = ask("Перенесите на 14:30")
+    assert moved["booking"]["start"] == "2026-12-06T14:30"
+    assert moved["booking"]["payment_url"] == url and len(gw.created) == 1
+    assert "Старая ссылка на оплату отключена" in moved["history"][1]["text"]
+    assert url not in moved["history"][1]["text"]
+
+    llm.script = [[("cancel_booking", {})], "Отменила бронь."]
+    cancelled = ask("Отмените бронь")
+    assert cancelled["booking"]["status"] == "cancelled"
+    assert "payment_url" not in cancelled["booking"]
+    assert cancelled["booking"]["payment_note"] == "Оплачивать ничего не нужно"
+    assert all(url not in m["text"] for m in cancelled["history"])
+    state = c.get("/api/t/yulia/booking", params={"session": session}).json()
+    assert state["booking"] == cancelled["booking"] and state["history"] == cancelled["history"]
+
+
+def test_booking_page_has_controls_for_the_pending_hold_and_prices(client) -> None:
+    c, _ = client
+    page = c.get("/t/yulia").text
+    assert "Свернуть цены" in page
+    assert ">Перенести</button>" in page and ">Отменить</button>" in page
+    assert ">Условия отмены</button>" in page
+    assert page.count('id="b-pay"') == 1
 
 
 def test_chat_validates_input(client) -> None:

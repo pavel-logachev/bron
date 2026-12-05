@@ -41,13 +41,18 @@
         </section>
         {% endfor %}
         <p class="note">Окно закрепляется за вами после предоплаты через ЮKassa. Остаток – на месте. Чек приходит на телефон или почту.</p>
+        <button class="price-toggle price-collapse" id="close-prices" type="button" aria-controls="prices">Свернуть цены</button>
       </aside>
 
       <section class="chat" aria-label="Чат с администратором">
         <div class="chat-head">
           <div>
             <div class="chat-title">Администратор</div>
-            <div class="chat-sub">Подберет время и пришлет ссылку на предоплату</div>
+            <div class="chat-sub">Подберет время и покажет, как внести предоплату</div>
+            <details id="booking-policy">
+              <summary>Условия записи</summary>
+              <p>{{ t.policy }}</p>
+            </details>
           </div>
         </div>
 
@@ -63,9 +68,9 @@
             </div>
             <span class="badge" id="b-status"></span>
           </div>
-          <div class="booking-money" id="b-money"></div>
           <div class="booking-hold" id="b-hold" hidden></div>
-          <a class="pay" id="b-pay" href="#" target="_blank" rel="noopener" hidden>Оплатить</a>
+          <div class="booking-money" id="b-money"></div>
+          <a class="pay" id="b-pay" target="_blank" rel="noopener" hidden>Оплатить</a>
         </div>
 
         <div class="chips" id="chips">
@@ -74,6 +79,11 @@
           {% endfor %}
           <button type="button" data-ask="Какие окна есть завтра?">Окна на завтра</button>
           <button type="button" data-ask="Что вы посоветуете?">Посоветуйте</button>
+        </div>
+        <div class="chips" id="hold-chips" hidden>
+          <button type="button" data-ask="Хочу перенести запись">Перенести</button>
+          <button type="button" data-ask="Отмените мою запись">Отменить</button>
+          <button type="button" id="show-policy" aria-controls="booking-policy" aria-expanded="false">Условия отмены</button>
         </div>
 
         <form class="composer" id="composer" autocomplete="off">

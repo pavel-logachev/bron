@@ -5,6 +5,7 @@ from bron.seed import seed_yulia
 
 def test_seed_matches_site_and_has_all_prepay_kinds(s) -> None:
     t = seed_yulia(s)
+    assert "При отмене за 24 часа" in t.policy
     by_name = {x.name: x for x in t.services}
     assert by_name["Классика"].price_kop == 300_000
     assert by_name["2D"].price_kop == 350_000

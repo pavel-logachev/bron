@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import secrets
 from pathlib import Path
 from typing import Any
@@ -12,19 +13,23 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from bron.agents.client import ClientAgent, open_conversation
 from bron.agents.payment_tools import payment_tools
 from bron.agents.tools import ToolContext, booking_info, rub, service_info
-from bron.core.booking import Booking, Channel
+from bron.core.booking import Booking, BookingStatus, Channel
 from bron.core.journal import Conversation
 from bron.core.models import Tenant
-from bron.core.payments import active_payment
-from bron.core.timeutil import utcnow
+from bron.core.payments import PaymentPurpose, PaymentRecord, PaymentStatus, active_payment, balance_due
+from bron.core.timeutil import to_db, utcnow
 from bron.services import Services
 
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 router = APIRouter()
+URL_RE = re.compile(r"(?:\[[^\]\n]*\]\((https?://[^\s<>()]+)\))|(https?://[^\s<>()]+)")
+URL_PUNCTUATION = ".,;!?]"
+STALE_PAYMENT_LINK = "[Старая ссылка на оплату отключена]"
 
 
 class ChatIn(BaseModel):
@@ -50,28 +55,95 @@ def agent_of(services: Services) -> ClientAgent:
     return ClientAgent(services.llm, None, tools, schemas)
 
 
-def booking_state(services: Services, tenant: Tenant, conv_id: int) -> dict[str, Any] | None:
-    with services.factory() as s:
-        conv = s.get(Conversation, conv_id)
-        if conv is None or conv.booking_id is None:
-            return None
-        b = s.get(Booking, conv.booking_id)
-        if b is None:
-            return None
-        info = booking_info(b, tenant.timezone)
-        rec = active_payment(s, b.id)
-        if rec and rec.confirmation_url:
-            info["payment_url"] = rec.confirmation_url
-        return info
+def booking_state(s: Session, tenant: Tenant, b: Booking) -> dict[str, Any]:
+    info = booking_info(b, tenant.timezone)
+    status = b.status
+    if status is BookingStatus.HOLD and (b.hold_expires_at is None or b.hold_expires_at <= to_db(utcnow())):
+        # Право на оплату не зависит от того, успел ли отработать фоновый опрос.
+        status = BookingStatus.EXPIRED
+        info.update(status=status.value)
+        info.pop("hold_message", None)
+        info.pop("hold_until", None)
+    if status in (BookingStatus.CANCELLED, BookingStatus.EXPIRED):
+        info["payment_note"] = "Оплачивать ничего не нужно"
+    elif status in (BookingStatus.PAID, BookingStatus.DONE):
+        info["pay_on_site"] = rub(balance_due(s, b))
+
+    if status in (BookingStatus.HOLD, BookingStatus.PAID):
+        purpose = PaymentPurpose.PREPAY if status is BookingStatus.HOLD else PaymentPurpose.BALANCE
+        rec = active_payment(s, b.id, purpose)
+        if rec and rec.status is PaymentStatus.PENDING and rec.confirmation_url:
+            info.update(payment_url=rec.confirmation_url, payment_amount=rub(rec.amount_kop))
+    return info
 
 
-def visible_history(conv: Conversation | None) -> list[dict[str, str]]:
-    """Реплики клиента и администратора без служебных сообщений инструментов."""
-    return [
-        {"role": m["role"], "text": m["content"]}
-        for m in (conv.messages if conv else [])
-        if m.get("role") in ("user", "assistant") and m.get("content")
+def visible_history(
+    s: Session, conv: Conversation, current: Booking | None, payment_url: str | None
+) -> list[dict[str, str]]:
+    """Ссылки на оплату живут в карточке, не в старых репликах."""
+    messages = [
+        m for m in (conv.messages or []) if m.get("role") in ("user", "assistant") and m.get("content")
     ]
+    candidates = set()
+    for message in messages:
+        if message["role"] == "assistant":
+            for match in URL_RE.finditer(message["content"]):
+                url = match[1] or match[2]
+                candidates.update((url, url.rstrip(URL_PUNCTUATION)))
+    known_urls = (
+        set(
+            s.scalars(
+                select(PaymentRecord.confirmation_url).where(
+                    PaymentRecord.tenant_id == conv.tenant_id,
+                    PaymentRecord.confirmation_url.in_(candidates),
+                )
+            )
+        )
+        if candidates
+        else set()
+    )
+    history = []
+    for message in messages:
+        role, text = message["role"], message["content"]
+        if role == "assistant" and known_urls:
+            same_slot = (
+                current is not None
+                and message.get("booking_id") == current.id
+                and message.get("booking_start") == current.start_at.isoformat()
+            )
+
+            def replace_link(match: re.Match[str], same_slot: bool = same_slot, text: str = text) -> str:
+                url = match[1] or match[2]
+                exact = url if url in known_urls else url.rstrip(URL_PUNCTUATION)
+                if exact not in known_urls:
+                    return match[0]
+                if same_slot and exact == payment_url:
+                    # Отдельную строку со ссылкой убираем, внутри фразы оставляем подсказку.
+                    before = text[: match.start()].rsplit("\n", 1)[-1]
+                    after = text[match.end() :].split("\n", 1)[0]
+                    if not before.strip() and not after.strip():
+                        return ""
+                    return "кнопка оплаты в карточке" + (url[len(exact) :] if not match[1] else "")
+                return STALE_PAYMENT_LINK + (url[len(exact) :] if not match[1] else "")
+
+            text = URL_RE.sub(replace_link, text).strip()
+            if not text:
+                text = "Оплата доступна по кнопке в карточке."
+        history.append({"role": role, "text": text})
+    return history
+
+
+def chat_state(s: Session, tenant: Tenant, conv: Conversation | None) -> dict[str, Any]:
+    if conv is None:
+        return {"booking": None, "history": []}
+    b = s.get(Booking, conv.booking_id) if conv.booking_id else None
+    if b is not None and (b.tenant_id != tenant.id or b.client_id != conv.client_id):
+        b = None
+    info = booking_state(s, tenant, b) if b is not None else None
+    return {
+        "booking": info,
+        "history": visible_history(s, conv, b, info.get("payment_url") if info else None),
+    }
 
 
 @router.get("/", include_in_schema=False)
@@ -112,9 +184,12 @@ async def chat(request: Request, slug: str, body: ChatIn) -> dict[str, Any]:
     )
     reply = await agent_of(services).reply(ctx, body.text)
     with services.factory() as s:
-        conv = s.get(Conversation, conv_id)
-        history_len = len(visible_history(conv))
-    return {"reply": reply.text, "booking": booking_state(services, t, conv_id), "history_len": history_len}
+        state = chat_state(s, t, s.get(Conversation, conv_id))
+    history = state["history"]
+    visible_reply = (
+        history[-1]["text"] if reply.text and history and history[-1]["role"] == "assistant" else ""
+    )
+    return {**state, "reply": visible_reply, "history_len": len(history)}
 
 
 @router.get("/api/t/{slug}/booking")
@@ -129,9 +204,7 @@ def booking(request: Request, slug: str, session: str) -> dict[str, Any]:
                 Conversation.external_id == session,
             )
         ).first()
-        conv_id = conv.id if conv else None
-        history = visible_history(conv)
-    return {"booking": booking_state(services, t, conv_id) if conv_id else None, "history": history}
+        return chat_state(s, t, conv)
 
 
 __all__ = ["router", "rub"]
