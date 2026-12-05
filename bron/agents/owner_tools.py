@@ -161,19 +161,25 @@ async def list_bookings(ctx: ToolContext, args: dict[str, Any]) -> dict:
 
 
 async def list_payments(ctx: ToolContext, args: dict, gateway_for: Callable[[int], YooKassaMCP]) -> dict:
-    """Платежи по записям за период со свежим статусом из ЮKassa для неоплаченных."""
+    """Платежи по записям с визитом в периоде, свежий статус неоплаченных – из ЮKassa.
+
+    Период – по дате визита, как у list_bookings: «кто не оплатил на завтра» – это визиты завтра,
+    а ссылки на них создавались раньше. Деньги по дате поступления – money_summary.
+    """
     with ctx.factory() as s:
         t = s.get(Tenant, ctx.tenant_id)
         first, last, start, end = date_range(args, t.timezone)
         records = list(
             s.scalars(
                 select(PaymentRecord)
+                .join(Booking, Booking.id == PaymentRecord.booking_id)
                 .where(
                     PaymentRecord.tenant_id == t.id,
-                    PaymentRecord.created_at >= start,
-                    PaymentRecord.created_at < end,
+                    Booking.tenant_id == t.id,
+                    Booking.start_at >= start,
+                    Booking.start_at < end,
                 )
-                .order_by(PaymentRecord.created_at, PaymentRecord.id)
+                .order_by(Booking.start_at, PaymentRecord.id)
             )
         )
         now = ctx.now()
@@ -226,6 +232,7 @@ async def list_payments(ctx: ToolContext, args: dict, gateway_for: Callable[[int
             )
         return {
             "period": period_label(first, last),
+            "period_by": "дата визита",
             "totals": {
                 "paid": totals["paid"],
                 "paid_sum": rub(totals["paid_sum"]),
@@ -444,7 +451,7 @@ SCHEMAS = [
     ),
     fn(
         "list_payments",
-        "Платежи по записям за период: кто оплатил, кто не оплатил, суммы и итоги. Неоплаченные проверяет в ЮKassa заново",
+        "Платежи по записям с визитом в этот период: кто оплатил, кто не оплатил, суммы и итоги. Неоплаченные проверяет в ЮKassa заново",
         PERIOD,
         list(PERIOD),
     ),

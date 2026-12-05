@@ -132,7 +132,12 @@ def owner_page(request: Request, slug: str) -> HTMLResponse:
     return templates.TemplateResponse(
         request,
         "owner.html",
-        {"t": t, "page_url": f"{base}/t/{t.slug}", "mcp_url": f"{base}/t/{t.slug}/mcp"},
+        {
+            "t": t,
+            "page_url": f"{base}/t/{t.slug}",
+            "mcp_url": f"{base}/t/{t.slug}/mcp",
+            "test_mode": services.test_mode(t),
+        },
     )
 
 

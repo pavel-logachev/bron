@@ -72,10 +72,10 @@ h1 { font-size: 1.25rem; line-height: 1.25; margin: 0; }
 .chat {
   background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
   --chat-height: calc(100dvh - 132px);
-  display: flex; flex-direction: column; height: var(--chat-height); min-width: 0; min-height: 600px;
+  /* Высота экрана, но не меньше, чем нужно карточке записи, кнопкам и полю ввода: иначе они
+     вылезают из чата и наезжают на подвал. Переписка при этом прокручивается внутри. */
+  display: flex; flex-direction: column; min-width: 0; min-height: max(600px, var(--chat-height));
 }
-.chat:has(#booking-policy[open]) { height: auto; min-height: max(600px, var(--chat-height)); }
-.chat:has(#booking-policy[open]) .messages { flex-basis: 104px; }
 .chat-head { padding: 14px 18px; border-bottom: 1px solid var(--line); }
 .chat-title { font-weight: 700; }
 .chat-sub { color: var(--muted); font-size: .88rem; }
@@ -83,7 +83,7 @@ h1 { font-size: 1.25rem; line-height: 1.25; margin: 0; }
 #booking-policy summary { color: var(--accent); cursor: pointer; width: fit-content; }
 #booking-policy p { margin: 6px 0 0; max-height: min(40dvh, 16rem); overflow-y: auto; white-space: pre-line; }
 
-.messages { flex: 1; min-height: 104px; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+.messages { flex: 1 1 0; min-height: 104px; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
 .msg { flex: none; max-width: 86%; padding: 10px 14px; border-radius: 16px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .msg.bot { background: #f1edeb; align-self: flex-start; border-bottom-left-radius: 6px; }
 .msg.me { background: var(--accent); color: var(--accent-ink); align-self: flex-end; border-bottom-right-radius: 6px; }
@@ -106,6 +106,7 @@ h1 { font-size: 1.25rem; line-height: 1.25; margin: 0; }
   background: var(--accent); color: var(--accent-ink); border-radius: 12px; padding: 12px; font-weight: 700;
 }
 .pay:hover, .pay:focus-visible { filter: brightness(1.08); }
+.test-pay { margin: 10px 0 -2px; font-size: .82rem; color: var(--muted); }
 .save-card {
   display: flex; align-items: center; gap: 10px; margin-top: 12px; font-size: .92rem; color: var(--ink); cursor: pointer;
 }
@@ -119,7 +120,9 @@ h1 { font-size: 1.25rem; line-height: 1.25; margin: 0; }
 }
 .chips button:hover, .chips button:focus-visible { border-color: var(--accent); color: var(--accent); }
 .chips button.armed { border-color: #b3261e; color: #b3261e; font-weight: 600; }
-#hold-chips button { padding: 7px 10px; font-size: .86rem; }
+#hold-chips { flex-wrap: nowrap; gap: 6px; }
+@media (max-width: 370px) { #hold-chips { flex-wrap: wrap; } }
+#hold-chips button { padding: 7px 9px; font-size: .84rem; white-space: nowrap; }
 
 .composer { display: flex; gap: 8px; padding: 12px 16px 16px; border-top: 1px solid var(--line); align-items: flex-end; }
 .composer textarea {
@@ -142,7 +145,7 @@ h1 { font-size: 1.25rem; line-height: 1.25; margin: 0; }
   .page { padding: 28px 24px 32px; }
   .layout:has(.info.open) { grid-template-columns: 380px minmax(0, 1fr); }
   .info { overflow-y: auto; max-height: calc(100dvh - 170px); }
-  .chat { --chat-height: calc(100dvh - 170px); min-height: 0; }
+  .chat { --chat-height: calc(100dvh - 170px); min-height: var(--chat-height); }
 }
 
 /* Атрибут hidden сильнее display у классов: скрытая кнопка оплаты не должна показываться. */

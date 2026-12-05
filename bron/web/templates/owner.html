@@ -14,7 +14,7 @@
         <div class="logo" aria-hidden="true">{{ t.name[:1] }}</div>
         <div>
           <h1>{{ t.name }}</h1>
-          <p class="muted">Кабинет владельца</p>
+          <p class="muted">Кабинет владельца{% if test_mode %} · <span class="badge" title="Оплаты идут в тестовый магазин ЮKassa. Подключите токен своего магазина, чтобы принимать деньги.">Тестовый режим</span>{% endif %}</p>
         </div>
       </div>
       <a class="price-toggle" href="{{ page_url }}" target="_blank" rel="noopener">Страница записи</a>

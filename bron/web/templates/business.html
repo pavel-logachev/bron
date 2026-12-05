@@ -74,6 +74,7 @@
             <input type="checkbox" id="b-save">
             <span id="b-save-text">Запомнить карту для следующих записей</span>
           </label>
+          {% if test_mode %}<p class="test-pay" id="b-test" hidden>Тестовая оплата, деньги не спишутся</p>{% endif %}
           <a class="pay" id="b-pay" target="_blank" rel="noopener" hidden>Оплатить</a>
         </div>
 
