@@ -183,7 +183,15 @@ def test_cancel_unpaid_frees_slot(mcp: Mcp) -> None:
         "structuredContent"
     ]
     ref = {"booking_id": held["booking_id"], "access_key": held["access_key"]}
+    assert mcp.tool("get_payment_link", **ref)["structuredContent"]["payment_status"] == "pending"
     assert mcp.tool("cancel_booking", **ref)["structuredContent"]["status"] == "cancelled"
+    # Ссылка снятой брони больше не ждет оплаты: помощнику не нужно опрашивать платеж.
+    after = mcp.tool("get_booking_status", **ref)
+    assert (after["structuredContent"]["booking_status"], after["structuredContent"]["payment_status"]) == (
+        "cancelled",
+        "not_required",
+    )
+    assert "платить не нужно" in after["content"][0]["text"]
     other = mcp.tool("hold_slot", service_id=1, start="2026-12-20T12:00", name="Г", phone="89160006666")
     assert not other["isError"]
 

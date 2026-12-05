@@ -38,6 +38,7 @@ PAYMENT_STATES = {
     "unknown": "Исход создания платежа пока неизвестен. Не платите повторно.",
     "late_payment": "Оплата пришла после снятия брони. Вопрос передан владельцу.",
     "superseded_paid": "Оплачена старая ссылка. Вопрос передан владельцу.",
+    "not_required": "Бронь снята, платить не нужно. Если клиент все же оплатит прежнюю ссылку, деньги вернет владелец.",
 }
 BOOKING_STATUS_DOC = "; ".join(f"{key}: {meaning}" for key, meaning in BOOKING_STATES.items())
 PAYMENT_STATUS_DOC = " ".join(f"{key}: {meaning}" for key, meaning in PAYMENT_STATES.items())
@@ -71,6 +72,9 @@ def booking_status(ctx: ToolContext, s: Session, booking: Booking, timezone: str
         payment = "no_payment"
     elif record.status is PaymentStatus.SUCCEEDED:
         payment = "late_payment"
+    elif status in ("cancelled", "expired") and record.status is PaymentStatus.PENDING:
+        # Незавершенный платеж снятой брони: ждать его не нужно, поздняя оплата уйдет владельцу.
+        payment = "not_required"
     elif record.status is PaymentStatus.PENDING and record.yk_payment_id is None:
         payment = "unknown"
     else:
