@@ -31,6 +31,9 @@ class Case:
     reference: str
     calls: list[tuple[str, dict[str, Any]]]
     problem: str | None
+    shop: str = ""
+    price_list: str = ""
+    state: str = ""
 
 
 def _items(value: Any) -> list[Any]:
@@ -55,8 +58,9 @@ def _calls(raw: Any) -> list[tuple[str, dict[str, Any]]]:
 
 def parse_case(raw: Any, line: int) -> Case:
     data = raw if isinstance(raw, dict) else {}
-    context = data.get("context")
-    raw_role = context.get("role") if isinstance(context, dict) else None
+    raw_context = data.get("context")
+    context = raw_context if isinstance(raw_context, dict) else {}
+    raw_role = context.get("role")
     role = raw_role.strip().casefold() if isinstance(raw_role, str) else "client"
     raw_channel = data.get("channel")
     channel = (
@@ -82,6 +86,9 @@ def parse_case(raw: Any, line: int) -> Case:
         reference=reference if isinstance(reference, str) else "",
         calls=calls,
         problem=problem,
+        shop=context["shop"].strip() if isinstance(context.get("shop"), str) else "",
+        price_list=context["price_list"] if isinstance(context.get("price_list"), str) else "",
+        state=context["state"] if isinstance(context.get("state"), str) else "",
     )
 
 

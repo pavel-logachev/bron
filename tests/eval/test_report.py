@@ -23,3 +23,6 @@ async def test_report_renders_only_aggregates_and_distinguishes_no_checks():
     assert "I3_catalog_amount" in report
     assert "private-" not in report
     assert "0/0" in report
+    assert "| Роль: client | 1/1" in report
+    assert "| mcp / client | 1/1" in report
+    assert "| Тег |" not in report

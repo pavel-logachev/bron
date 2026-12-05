@@ -71,3 +71,41 @@ async def test_chat_uses_journal_tokens_and_keeps_errors_private():
     assert good["prompt_tokens"] == 110 and good["completion_tokens"] == 16 and good["cost_rub"] == 0.26
     assert error["status"] == "error" and error["error"] == "llm_http_403"
     assert "секрет" not in str(error)
+
+
+async def test_owner_is_skipped_without_agent_even_with_context(monkeypatch):
+    from eval import run
+    from eval.cases import resolve_now
+
+    monkeypatch.setattr(run, "OWNER_AGENT_FACTORY", None)
+    case = parse_case({"q": "Сводка", "context": {"role": "owner", "price_list": "Прайс владельца"}}, 1)
+    now = resolve_now("2026-12-08T10:00")
+    [row] = await run_cases([case], now, None)
+    assert row["status"] == "skipped" and row["reason"] == "owner_agent_missing"
+    result = run.make_result([row], "fake", now, quiet=True)
+    assert result["summary"]["by_role"]["owner"]["skip_reasons"] == {"owner_agent_missing": 1}
+    assert result["summary"]["by_channel_role"]["chat"]["owner"]["total"] == 1
+
+
+async def test_owner_uses_its_agent_when_available(monkeypatch):
+    from types import SimpleNamespace
+
+    from bron.core.booking import Channel
+    from bron.llm.gateway import LLM
+    from eval import run
+    from eval.cases import resolve_now
+    from eval.fake_gateway import FakeGateway
+
+    class Owner:
+        async def reply(self, ctx, user_text):
+            assert ctx.channel == Channel.OWNER
+            return SimpleNamespace(text=f"Сводка: {user_text}")
+
+    def owner_agent(llm, gateway):
+        assert isinstance(gateway, FakeGateway)
+        return Owner()
+
+    monkeypatch.setattr(run, "OWNER_AGENT_FACTORY", owner_agent)
+    case = parse_case({"q": "оплаты", "context": {"role": "owner"}, "expect": {"contains": "Сводка"}}, 1)
+    [row] = await run_cases([case], resolve_now("2026-12-08T10:00"), LLM(auth="", folder_id="", model=""))
+    assert row["status"] == "passed"
