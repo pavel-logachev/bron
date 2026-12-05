@@ -286,10 +286,11 @@ def hold_slot(
     channel: Channel,
     now: datetime,
     staff_id: int | None = None,
+    commit: bool = True,
 ) -> Booking:
-    """Ставит временную бронь и фиксирует транзакцию.
+    """Ставит временную бронь после повторной проверки окна (I1).
 
-    Окно перепроверяется под блокировкой, показанный ранее список окон не используется (I1).
+    При commit=False вызывающий код держит _booking_lock до фиксации транзакции.
     """
     if service.tenant_id != tenant.id or client.tenant_id != tenant.id:
         raise BookingError("wrong_tenant", "Услуга или клиент относятся к другому бизнесу")
@@ -305,7 +306,10 @@ def hold_slot(
                 booking = _create_hold(
                     s, tenant, service, client, start, channel, now, staff_id=slot.staff_id
                 )
-                s.commit()
+                if commit:
+                    s.commit()
+                else:
+                    s.flush()
                 return booking
         raise slot_busy_info(s, tenant, service, start, now, staff_id=staff_id)
 

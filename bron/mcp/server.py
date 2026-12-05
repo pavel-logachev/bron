@@ -7,27 +7,37 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from bron import __version__
 from bron.agents import tools as agent_tools
 from bron.agents.tools import ToolContext
-from bron.core.booking import Booking, BookingStatus, Channel
+from bron.core.booking import Booking, BookingError, BookingStatus, Channel, _booking_lock, hold_slot
 from bron.core.journal import AgentStep, Conversation
-from bron.core.models import Service, Tenant
+from bron.core.mcp_requests import McpRequest
+from bron.core.models import Client, Service, Tenant
 from bron.core.payments import Gateway, PaymentError
 from bron.core.timeutil import to_db
 from bron.mcp.payment import BOOKING_STATUS_DOC, PAYMENT_STATUS_DOC, booking_status, payment_link
 from bron.mcp.results import output_schema, tool_result
-from bron.mcp.validation import SQLITE_MAX_ID, ToolError, validate_call
+from bron.mcp.validation import (
+    REQUEST_ID_SCHEMA,
+    SQLITE_MAX_ID,
+    ToolError,
+    validate_arguments,
+    validate_dates_and_times,
+)
 from bron.mcp.waitlist import WaitlistTools
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -35,6 +45,8 @@ PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 MAX_HOLDS_PER_CONTACT = 1
 
 Handler = Callable[[ToolContext, dict[str, Any]], Awaitable[dict[str, Any]]]
+RETRY_DESCRIPTION = " Передавайте request_id, чтобы безопасно повторить запрос после обрыва связи."
+ACCESS_FIELDS = ("access_key", "waitlist_key")
 
 
 def _schema(properties: dict[str, Any], required: list[str]) -> dict[str, Any]:
@@ -93,6 +105,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Временная бронь окна на имя клиента. Возвращает booking_id, access_key и срок: без предоплаты "
             "бронь снимется. Контакт обязателен – на него придет чек ЮKassa. Вызывать только с согласия клиента."
+            + RETRY_DESCRIPTION
         ),
         "inputSchema": _schema(
             {
@@ -101,6 +114,7 @@ TOOLS: list[dict[str, Any]] = [
                 "name": {"type": "string"},
                 "phone": {"type": "string", "description": "Российский номер, на него придет чек"},
                 "email": {"type": "string", "description": "Если нет телефона"},
+                "request_id": REQUEST_ID_SCHEMA,
             },
             ["service_id", "start", "name"],
         ),
@@ -146,7 +160,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Очередь на услугу и дату, когда подходящих окон нет. Сохраните waitlist_id и секретный "
             "waitlist_key, проверяйте get_waitlist_status. Услуга должна целиком поместиться между "
-            "time_from и time_to, границы не могут совпадать. Повторный вызов не выдает ключ существующей заявки."
+            "time_from и time_to, границы не могут совпадать." + RETRY_DESCRIPTION
         ),
         "inputSchema": _schema(
             {
@@ -160,6 +174,7 @@ TOOLS: list[dict[str, Any]] = [
                 "name": {"type": "string"},
                 "phone": {"type": "string"},
                 "email": {"type": "string"},
+                "request_id": REQUEST_ID_SCHEMA,
             },
             ["service_id", "date", "name"],
         ),
@@ -222,7 +237,6 @@ class BusinessMcp:
             "get_slots": self._get_slots,
             "cancel_booking": agent_tools.cancel,
             "reschedule_booking": agent_tools.reschedule_booking,
-            "join_waitlist": self.waitlist.join,
             "get_waitlist_status": self.waitlist.status,
             "cancel_waitlist": self.waitlist.cancel,
         }
@@ -260,6 +274,8 @@ class BusinessMcp:
                         "при offered согласуйте предложенное окно и используйте выданные реквизиты для get_payment_link. "
                         "Для отмены заявки вызовите cancel_waitlist. Храните секретные access_key и waitlist_key "
                         "с соответствующими ID, не показывайте человеку и не логируйте. "
+                        "Для hold_slot и join_waitlist создавайте случайный request_id; после обрыва связи "
+                        "повторяйте вызов с теми же аргументами и request_id. "
                         "Ссылка не означает оплату: проверяйте booking_status и payment_status через get_booking_status."
                     ),
                 }
@@ -288,23 +304,18 @@ class BusinessMcp:
         if name not in TOOL_SCHEMAS:
             raise McpError(-32602, f"Нет инструмента {name}")
         try:
-            validate_call(name, TOOL_SCHEMAS[name], args, self.now(), tenant.timezone)
-            if "service_id" in args:
-                self._validate_service(tenant.id, args["service_id"])
+            validate_arguments(TOOL_SCHEMAS[name], args)
+            if "request_id" not in args:
+                validate_dates_and_times(name, args, self.now(), tenant.timezone)
+                if "service_id" in args and name not in ("hold_slot", "join_waitlist"):
+                    with self.factory() as s:
+                        self._validate_service(s, tenant.id, args["service_id"])
         except ToolError as e:
             return tool_result(name, e.data)
         started = time.monotonic()
         try:
-            if name == "hold_slot":
-                data = await self._hold(tenant, args, session_id)
-            elif name == "join_waitlist":
-                self.waitlist.check_configuration(tenant)
-                conv_id, contact = await self._contact_conversation(tenant, args, session_id)
-                data = (
-                    contact
-                    if "error" in contact
-                    else await self.handlers[name](self._ctx(tenant, conv_id), args)
-                )
+            if name in ("hold_slot", "join_waitlist"):
+                data = self._create(tenant, name, args, session_id)
             elif name in ("find_services", "get_slots", "get_waitlist_status", "cancel_waitlist"):
                 data = await self.handlers[name](self._ctx(tenant, 0), args)
             elif name in ("get_booking_status", "get_payment_link"):
@@ -356,24 +367,47 @@ class BusinessMcp:
             )
         return data
 
-    def _validate_service(self, tenant_id: int, service_id: int) -> None:
-        with self.factory() as s:
-            service = s.get(Service, service_id)
-            if service is None or service.tenant_id != tenant_id:
-                raise ToolError(
-                    "service_not_found", "Нет такой услуги. Сначала вызовите find_services.", "service_id"
-                )
-            if not service.active:
-                raise ToolError(
-                    "service_inactive", "Эта услуга сейчас недоступна. Вызовите find_services.", "service_id"
-                )
+    @staticmethod
+    def _validate_service(s: Session, tenant_id: int, service_id: int) -> Service:
+        service = s.get(Service, service_id)
+        if service is None or service.tenant_id != tenant_id:
+            raise ToolError(
+                "service_not_found", "Нет такой услуги. Сначала вызовите find_services.", "service_id"
+            )
+        if not service.active:
+            raise ToolError(
+                "service_inactive", "Эта услуга сейчас недоступна. Вызовите find_services.", "service_id"
+            )
+        return service
 
-    async def _contact_conversation(
-        self, tenant: Tenant, args: dict[str, Any], session_id: str | None
-    ) -> tuple[int, dict[str, Any]]:
-        """Диалог от имени помощника покупателя с контактом его человека."""
-        now = self.now()
-        with self.factory() as s:
+    def _create(
+        self, tenant: Tenant, name: str, args: dict[str, Any], session_id: str | None
+    ) -> dict[str, Any]:
+        request_id = args.get("request_id")
+        args_hash = ""
+        with _booking_lock, self.factory() as s:
+            now = self.now()
+            if request_id is not None:
+                # Захватываем запись SQLite до проверки ключа: это также защищает между процессами.
+                s.execute(text("BEGIN IMMEDIATE"))
+                payload = {k: v for k, v in args.items() if k != "request_id"}
+                args_hash = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+                saved = s.scalar(
+                    select(McpRequest).where(
+                        McpRequest.tenant_id == tenant.id, McpRequest.request_id == request_id
+                    )
+                )
+                if saved is not None:
+                    return self._replay(s, tenant, saved, name, args_hash)
+            current_tenant = s.get(Tenant, tenant.id)
+            if current_tenant is None:
+                raise McpError(-32001, "Бизнес не найден")
+            tenant = current_tenant
+            if request_id is not None:
+                validate_dates_and_times(name, args, now, tenant.timezone)
+            service = self._validate_service(s, tenant.id, args["service_id"])
+            if name == "join_waitlist":
+                self.waitlist.check_configuration(tenant)
             conv = Conversation(
                 tenant_id=tenant.id,
                 channel=Channel.AGENT.value,
@@ -383,39 +417,109 @@ class BusinessMcp:
                 updated_at=to_db(now),
             )
             s.add(conv)
-            s.commit()
-            conv_id = conv.id
-        ctx = self._ctx(tenant, conv_id)
-        contact = await agent_tools.set_contact(ctx, {k: args.get(k) for k in ("name", "phone", "email")})
-        return conv_id, contact
-
-    async def _hold(self, tenant: Tenant, args: dict[str, Any], session_id: str | None) -> dict[str, Any]:
-        conv_id, contact = await self._contact_conversation(tenant, args, session_id)
-        if "error" in contact:
-            return contact
-        ctx = self._ctx(tenant, conv_id)
-        with self.factory() as s:
-            conv = s.get(Conversation, conv_id)
-            active = s.scalars(
-                select(Booking).where(
-                    Booking.tenant_id == tenant.id,
-                    Booking.client_id == conv.client_id,
-                    Booking.status == BookingStatus.HOLD,
+            s.flush()
+            ctx = self._ctx(tenant, conv.id)
+            contact = agent_tools.set_contact_in_session(s, ctx, args)
+            if request_id is None:
+                # Без ключа диалог и контакт сохраняются даже при отказе в записи, как прежде.
+                s.commit()
+            if "error" in contact:
+                return contact
+            client = s.get(Client, conv.client_id)
+            result = (
+                self._hold(s, tenant, service, client, conv, args, now)
+                if name == "hold_slot"
+                else self.waitlist.join(s, tenant, service, client, ctx, args)
+            )
+            if "error" in result:
+                return result
+            if request_id is not None:
+                s.add(
+                    McpRequest(
+                        tenant_id=tenant.id,
+                        request_id=request_id,
+                        tool=name,
+                        args_hash=args_hash,
+                        booking_id=result.get("booking_id"),
+                        waitlist_id=result.get("waitlist_id"),
+                        response={k: v for k, v in result.items() if k not in ACCESS_FIELDS},
+                        created_at=to_db(now),
+                    )
                 )
-            ).all()
-            if len(active) >= MAX_HOLDS_PER_CONTACT:
-                return {
-                    "error": "У этого контакта уже есть неоплаченная бронь. Оплатите или отмените ее, затем ставьте новую.",
-                    "code": "hold_limit",
-                    "booking_id": active[0].id,
-                }
-        result = await agent_tools.hold(ctx, args)
-        if result.get("ok"):
-            with self.factory() as s:
-                b = s.get(Booking, result["booking_id"])
-                result["access_key"] = b.access_key
-                result["next"] = "Вызовите get_payment_link и передайте ссылку человеку"
-        return result
+            s.commit()
+            return result
+
+    def _replay(
+        self, s: Session, tenant: Tenant, saved: McpRequest, name: str, args_hash: str
+    ) -> dict[str, Any]:
+        if saved.tool != name or not secrets.compare_digest(saved.args_hash, args_hash):
+            raise ToolError(
+                "request_id_conflict",
+                "Этот request_id уже использован с другим инструментом или аргументами.",
+                "request_id",
+            )
+        if saved.waitlist_id is not None:
+            return {**saved.response, "waitlist_key": self.waitlist.replay_key(s, tenant, saved.waitlist_id)}
+        booking = s.get(Booking, saved.booking_id)
+        if booking is None or booking.tenant_id != tenant.id:
+            raise ToolError("booking_access_denied", "Бронь не найдена.")
+        return {**saved.response, "access_key": booking.access_key}
+
+    @staticmethod
+    def _hold(
+        s: Session,
+        tenant: Tenant,
+        service: Service,
+        client: Client,
+        conv: Conversation,
+        args: dict[str, Any],
+        now: datetime,
+    ) -> dict[str, Any]:
+        active = s.scalars(
+            select(Booking).where(
+                Booking.tenant_id == tenant.id,
+                Booking.client_id == client.id,
+                Booking.status == BookingStatus.HOLD,
+            )
+        ).all()
+        if len(active) >= MAX_HOLDS_PER_CONTACT:
+            return {
+                "error": "У этого контакта уже есть неоплаченная бронь. Оплатите или отмените ее, затем ставьте новую.",
+                "code": "hold_limit",
+                "booking_id": active[0].id,
+            }
+        start = datetime.fromisoformat(args["start"]).replace(tzinfo=ZoneInfo(tenant.timezone))
+        try:
+            booking = hold_slot(
+                s,
+                tenant=tenant,
+                service=service,
+                client=client,
+                start=start,
+                channel=Channel.AGENT,
+                now=now,
+                commit=False,
+            )
+        except BookingError as e:
+            return {
+                "error": e.message,
+                "code": e.code,
+                "until": e.until,
+                "alternatives": [
+                    {
+                        "start": agent_tools.local_iso(dt, tenant.timezone),
+                        "label": agent_tools.local_label(dt, tenant.timezone),
+                    }
+                    for dt in e.alternatives
+                ],
+            }
+        conv.booking_id = booking.id
+        return {
+            "ok": True,
+            **agent_tools.booking_info(booking, tenant.timezone),
+            "access_key": booking.access_key,
+            "next": "Вызовите get_payment_link и передайте ссылку человеку",
+        }
 
     def _authorized_booking(self, s: Session, tenant: Tenant, args: dict[str, Any]) -> Booking:
         booking = s.get(Booking, args["booking_id"])
@@ -472,7 +576,7 @@ class BusinessMcp:
             return t
 
     def _journal(self, tenant: Tenant, name: str, args: dict[str, Any], ok: bool, started: float) -> None:
-        safe = {k: v for k, v in args.items() if k not in ("access_key", "waitlist_key", "phone", "email")}
+        safe = {k: v for k, v in args.items() if k not in (*ACCESS_FIELDS, "phone", "email", "request_id")}
         with self.factory() as s:
             s.add(
                 AgentStep(

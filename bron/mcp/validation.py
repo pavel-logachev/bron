@@ -1,5 +1,6 @@
 """Проверка контракта MCP до создания диалога и вызова бизнес-логики."""
 
+import re
 from collections.abc import Callable, Mapping
 from datetime import date, datetime, time
 from typing import Any
@@ -7,6 +8,14 @@ from zoneinfo import ZoneInfo
 
 SQLITE_MAX_ID = 2**63 - 1
 MAX_RANGE_DAYS = 14
+REQUEST_ID_PATTERN = r"^[A-Za-z0-9_-]{8,64}(?![\s\S])"
+REQUEST_ID_SCHEMA = {
+    "type": "string",
+    "minLength": 8,
+    "maxLength": 64,
+    "pattern": REQUEST_ID_PATTERN,
+    "description": "Случайный ID операции: 8-64 символа A-Z, a-z, 0-9, _ или -. Не логируйте.",
+}
 
 
 class ToolError(Exception):
@@ -32,7 +41,7 @@ def _parse[T: (date, datetime, time)](
     raise ToolError(code, f"Неверный формат {field}. Пример: {example}.", field)
 
 
-def validate_call(name: str, schema: Mapping[str, Any], args: Any, now: datetime, timezone: str) -> None:
+def validate_arguments(schema: Mapping[str, Any], args: Any) -> None:
     if not isinstance(args, dict):
         raise ToolError("invalid_arguments", "arguments должен быть объектом.")
     properties = schema["properties"]
@@ -46,7 +55,10 @@ def validate_call(name: str, schema: Mapping[str, Any], args: Any, now: datetime
             raise ToolError("missing_argument", f"Укажите поле {field}.", field)
     for field, value in args.items():
         spec = properties[field]
-        if spec["type"] == "integer":
+        if field == "request_id":
+            if not isinstance(value, str) or not re.fullmatch(REQUEST_ID_PATTERN, value):
+                raise ToolError("invalid_request_id", REQUEST_ID_SCHEMA["description"], field)
+        elif spec["type"] == "integer":
             if type(value) is not int or not 1 <= value <= SQLITE_MAX_ID:
                 raise ToolError(
                     "invalid_argument", f"Поле {field} должно быть положительным целым ID.", field
@@ -54,6 +66,8 @@ def validate_call(name: str, schema: Mapping[str, Any], args: Any, now: datetime
         elif not isinstance(value, str):
             raise ToolError("invalid_argument", f"Поле {field} должно быть строкой.", field)
 
+
+def validate_dates_and_times(name: str, args: dict[str, Any], now: datetime, timezone: str) -> None:
     days = {
         field: _parse(args, field, date.fromisoformat, "invalid_date", "2026-12-12")
         for field in ("date_from", "date_to", "date")

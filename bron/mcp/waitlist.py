@@ -10,7 +10,6 @@ from sqlalchemy.orm import Session
 
 from bron.agents.tools import ToolContext, local_iso
 from bron.core.booking import Booking, BookingError, BookingStatus, _booking_lock, cancel_hold
-from bron.core.journal import Conversation
 from bron.core.models import Client, Service, Tenant
 from bron.core.timeutil import from_db, to_db
 from bron.core.waitlist import WaitlistEntry, WaitlistStatus, join_waitlist
@@ -36,28 +35,38 @@ class WaitlistTools:
     def check_configuration(self, tenant: Tenant) -> None:
         self._secret(tenant)
 
-    async def join(self, ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
-        with ctx.factory() as s:
-            tenant = s.get(Tenant, ctx.tenant_id)
-            conv = s.get(Conversation, ctx.conversation_id)
-            client = s.get(Client, conv.client_id)
-            service = s.get(Service, args["service_id"])
-            try:
-                entry = join_waitlist(
-                    s,
-                    tenant,
-                    service,
-                    client,
-                    date.fromisoformat(args["date"]),
-                    ctx.now(),
-                    time_from=time.fromisoformat(args["time_from"]) if "time_from" in args else None,
-                    time_to=time.fromisoformat(args["time_to"]) if "time_to" in args else None,
-                    conversation_id=conv.id,
-                    require_new=True,
-                )
-            except BookingError as e:
-                raise ToolError(e.code, e.message) from e
-            return {**self._view(s, tenant, entry, ctx), "waitlist_key": self._key(tenant, entry)}
+    def join(
+        self,
+        s: Session,
+        tenant: Tenant,
+        service: Service,
+        client: Client,
+        ctx: ToolContext,
+        args: dict[str, Any],
+    ) -> dict[str, Any]:
+        try:
+            entry = join_waitlist(
+                s,
+                tenant,
+                service,
+                client,
+                date.fromisoformat(args["date"]),
+                ctx.now(),
+                time_from=time.fromisoformat(args["time_from"]) if "time_from" in args else None,
+                time_to=time.fromisoformat(args["time_to"]) if "time_to" in args else None,
+                conversation_id=ctx.conversation_id,
+                require_new=True,
+                commit=False,
+            )
+        except BookingError as e:
+            raise ToolError(e.code, e.message) from e
+        return {**self._view(s, tenant, entry, ctx), "waitlist_key": self._key(tenant, entry)}
+
+    def replay_key(self, s: Session, tenant: Tenant, waitlist_id: int) -> str:
+        entry = s.get(WaitlistEntry, waitlist_id)
+        if entry is None or entry.tenant_id != tenant.id:
+            raise ToolError("waitlist_access_denied", "Заявка не найдена.")
+        return self._key(tenant, entry)
 
     def _authorized(self, s: Session, tenant: Tenant, args: dict[str, Any]) -> WaitlistEntry:
         entry = s.get(WaitlistEntry, args["waitlist_id"])

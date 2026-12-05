@@ -66,8 +66,12 @@ def join_waitlist(
     time_to: time | None = None,
     conversation_id: int | None = None,
     require_new: bool = False,
+    commit: bool = True,
 ) -> WaitlistEntry:
-    """Сохраняет заявку на местную дату. Повторный вызов возвращает ту же запись."""
+    """Сохраняет заявку на местную дату; по умолчанию повтор возвращает ту же запись.
+
+    При commit=False вызывающий код держит _booking_lock до фиксации транзакции.
+    """
     if service.tenant_id != tenant.id or client.tenant_id != tenant.id:
         raise BookingError("wrong_tenant", "Услуга или клиент относятся к другому бизнесу")
     if not service.active:
@@ -120,7 +124,10 @@ def join_waitlist(
             raise BookingError(
                 "waitlist_exists", "Заявка уже есть. Используйте сохраненные waitlist_id и waitlist_key."
             )
-        s.commit()
+        if commit:
+            s.commit()
+        else:
+            s.flush()
         return entry
 
 
