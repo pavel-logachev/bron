@@ -7,6 +7,7 @@ Yandex AI Studio: модели DeepSeek, GLM и YandexGPT работают в р
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from collections.abc import Callable
@@ -15,6 +16,8 @@ from typing import Any
 
 import httpx
 
+RETRIES = 1
+RETRY_DELAY = 1.0  # секунды
 YANDEX_URL = "https://llm.api.cloud.yandex.net/v1/chat/completions"
 
 # Цена за 1 млн токенов (вход, выход), ₽, Yandex AI Studio. Для журнала и экономики,
@@ -29,6 +32,10 @@ PRICE_PER_1M: dict[str, tuple[float, float]] = {
 
 class LLMError(Exception):
     pass
+
+
+class TransientLLMError(LLMError):
+    """Таймаут, обрыв или перегрузка: тот же запрос имеет смысл повторить."""
 
 
 @dataclass
@@ -130,11 +137,15 @@ class LLM:
         client = self._http or httpx.AsyncClient(timeout=self.timeout)
         try:
             r = await client.post(self.url, json=body, headers=headers, timeout=self.timeout)
+        except (httpx.TimeoutException, httpx.TransportError) as e:
+            raise TransientLLMError(f"{model}: {type(e).__name__}") from e
         except httpx.HTTPError as e:
             raise LLMError(f"{model}: {type(e).__name__}") from e
         finally:
             if self._http is None:
                 await client.aclose()
+        if r.status_code == 429 or r.status_code >= 500:
+            raise TransientLLMError(f"{model}: HTTP {r.status_code} {r.text[:300]}")
         if r.status_code != 200:
             raise LLMError(f"{model}: HTTP {r.status_code} {r.text[:300]}")
         data = r.json()
@@ -162,7 +173,13 @@ class LLM:
     ) -> LLMResponse:
         models = [self.model] + ([self.fallback_model] if self.fallback_model else [])
         last: Exception | None = None
-        for m in models:
+        # Каждая модель: попытка и один повтор при временном сбое, затем резервная модель.
+        attempts = [(m, n) for m in models for n in range(RETRIES + 1)]
+        for m, n in attempts:
+            if n and not isinstance(last, TransientLLMError):
+                continue
+            if n:
+                await asyncio.sleep(RETRY_DELAY * n)
             try:
                 resp = await self._once(m, messages, tools, temperature, max_tokens)
                 if self.journal:
