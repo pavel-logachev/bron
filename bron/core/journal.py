@@ -5,9 +5,10 @@ from __future__ import annotations
 import enum
 from datetime import datetime
 
-from sqlalchemy import JSON, ForeignKey, String
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import JSON, ForeignKey, String, select, update
+from sqlalchemy.orm import Mapped, Session, mapped_column
 
+from bron.core.timeutil import to_db
 from bron.db import Base
 
 
@@ -67,3 +68,50 @@ class OwnerTask(Base):
     status: Mapped[str] = mapped_column(String(16), default="open")  # open | done | dismissed
     created_at: Mapped[datetime]
     resolved_at: Mapped[datetime | None] = mapped_column(default=None)
+
+
+class OwnerProposalStatus(enum.StrEnum):
+    PROPOSED = "proposed"
+    CONFIRMED = "confirmed"
+    REJECTED = "rejected"
+    FAILED = "failed"
+
+
+class OwnerProposalKind(enum.StrEnum):
+    TIME_OFF = "time_off"
+    REFUND = "refund"
+    CANCEL_BOOKING = "cancel_booking"
+
+
+class OwnerProposal(Base):
+    """Черновик действия: параметры фиксирует код, решение принимает владелец."""
+
+    __tablename__ = "owner_proposals"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    tenant_id: Mapped[int] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), index=True)
+    conversation_id: Mapped[int] = mapped_column(
+        ForeignKey("conversations.id", ondelete="CASCADE"), index=True
+    )
+    kind: Mapped[OwnerProposalKind]
+    payload: Mapped[dict] = mapped_column(JSON)
+    summary: Mapped[str]
+    status: Mapped[OwnerProposalStatus] = mapped_column(default=OwnerProposalStatus.PROPOSED)
+    result: Mapped[str | None] = mapped_column(default=None)
+    created_at: Mapped[datetime]
+    decided_at: Mapped[datetime | None] = mapped_column(default=None)
+
+
+def append_owner_messages(
+    s: Session, conversation_id: int, tenant_id: int, now: datetime, *messages: dict
+) -> None:
+    # Читаем под блокировкой записи, чтобы результат кнопки и ответ модели не затерли друг друга.
+    scope = (
+        Conversation.id == conversation_id,
+        Conversation.tenant_id == tenant_id,
+        Conversation.channel == "owner",
+    )
+    s.execute(update(Conversation).where(*scope).values(id=Conversation.id))
+    conv = s.scalars(select(Conversation).where(*scope).execution_options(populate_existing=True)).one()
+    conv.messages = [*(conv.messages or []), *messages][-20:]
+    conv.updated_at = to_db(now)
