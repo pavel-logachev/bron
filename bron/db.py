@@ -35,7 +35,7 @@ def make_session_factory(engine: Engine) -> sessionmaker[Session]:
 
 
 def init_db(engine: Engine) -> None:
-    from bron.core import models  # noqa: F401  регистрирует модели
+    from bron.core import booking, models  # noqa: F401  регистрирует модели
 
     Base.metadata.create_all(engine)
 
