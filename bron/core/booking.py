@@ -261,7 +261,7 @@ def mark_paid(s: Session, booking: Booking, now: datetime) -> bool:
     if booking.status is BookingStatus.HOLD:
         _set(booking, BookingStatus.PAID, now)
         booking.hold_expires_at = None
-        s.flush()
+        s.commit()
         return True
     with _booking_lock:
         busy = busy_intervals(

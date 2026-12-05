@@ -146,3 +146,32 @@ def test_label_is_full_and_correct() -> None:
         local_label(to_utc(datetime(2026, 12, 6, 15, 0), "Europe/Moscow"), "Europe/Moscow")
         == "воскресенье, 6 декабря, 15:00"
     )
+
+
+async def test_payment_link_tool_and_paid_check(factory, setup) -> None:
+    from bron.agents.payment_tools import payment_tools
+    from tests.core.test_payments import FakeGateway
+
+    ctx, two_d = setup
+    gw = FakeGateway()
+    tools, schemas = payment_tools(lambda _tid: gw)
+    llm = ScriptedLLM(
+        [
+            [("set_contact", {"name": "Аня", "phone": "89100001122"})],
+            [("hold_slot", {"service_id": two_d, "start": "2026-12-06T14:00"})],
+            [("get_payment_link", {})],
+            "Ссылка на предоплату 1 050 ₽: https://yoomoney.ru/checkout/1",
+        ]
+    )
+    agent = ClientAgent(llm, None, tools, schemas)
+    r = await agent.reply(ctx, "2D в воскресенье в 14, Аня 89100001122")
+    assert "checkout/1" in r.text and len(gw.created) == 1
+    llm.script = [[("check_payment", {})], "Оплата пока не поступила"]
+    await agent.reply(ctx, "я оплатила")
+    with factory() as s:
+        assert s.scalars(select(Booking)).one().status is BookingStatus.HOLD
+    gw.pay("pay-0001")
+    llm.script = [[("check_payment", {})], "Оплата получена, вы записаны"]
+    await agent.reply(ctx, "а сейчас?")
+    with factory() as s:
+        assert s.scalars(select(Booking)).one().status is BookingStatus.PAID
