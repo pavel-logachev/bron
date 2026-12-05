@@ -35,6 +35,8 @@
 .btn:disabled { opacity: .55; cursor: default; filter: none; }
 .btn.ghost { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
 
+.shop { margin-top: 12px; }
+.shop p { margin: 6px 0 0; }
 .grid2 { display: grid; grid-template-columns: 1fr; gap: 12px; }
 @media (min-width: 720px) { .grid2 { grid-template-columns: 1fr 1fr; } }
 

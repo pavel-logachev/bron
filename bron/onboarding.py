@@ -272,7 +272,9 @@ def make_slug(s: Session, name: str) -> str:
     return slug
 
 
-def create_tenant(s: Session, draft: CatalogDraft, *, name: str, address: str = "") -> Tenant:
+def create_tenant(
+    s: Session, draft: CatalogDraft, *, name: str, address: str = "", yookassa_token_enc: str = ""
+) -> Tenant:
     """Создает бизнес из подтвержденного владельцем черновика. Повторно проверяет все поля."""
     checked = normalize(
         {
@@ -311,6 +313,7 @@ def create_tenant(s: Session, draft: CatalogDraft, *, name: str, address: str = 
         description=draft.business_kind,
         address=address.strip()[:300],
         owner_secret=secrets.token_urlsafe(16),
+        yookassa_token_enc=yookassa_token_enc,
         agent_notes="Обращайся на «вы», коротко и по делу.",
     )
     for x in checked.services:

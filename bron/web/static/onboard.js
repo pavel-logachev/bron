@@ -183,13 +183,17 @@
     $("create").disabled = true;
     $("create-state").textContent = "Создаем бизнес…";
     try {
-      const r = await post("/api/onboard/create", {name, address: $("biz-address").value, draft, code: code()});
+      const r = await post("/api/onboard/create", {name, address: $("biz-address").value, yookassa_token: $("yk-token").value, draft, code: code()});
+      $("yk-token").value = "";
       clearInterval(tick);
       const took = started ? fmt((Date.now() - started) / 1000) : "";
       $("done-title").textContent = `«${r.name}» принимает записи с предоплатой. ${r.services}\u00a0услуг, подключено за\u00a0${took}`;
       $("l-page").href = r.page; $("l-page").textContent = r.page;
       $("l-mcp").textContent = r.mcp;
       $("l-owner").textContent = r.owner;
+      $("shop-note").textContent = r.own_shop
+        ? "Оплаты идут в ваш магазин ЮKassa через его MCP-сервер."
+        : "Оплаты идут в демо-магазин стенда. Свой магазин подключается токеном MCP.";
       $("open-page").href = r.page;
       step(3);
     } catch (e) {
