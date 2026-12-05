@@ -297,6 +297,9 @@ def _apply_status(s: Session, rec: PaymentRecord, yk: YkPayment, now: datetime) 
         s.commit()
         return "superseded_paid"
     if rec.purpose is PaymentPurpose.BALANCE:
+        if was_paid:
+            s.commit()
+            return "balance_paid"
         if b.status not in (BookingStatus.PAID, BookingStatus.DONE):
             s.add(
                 OwnerTask(
@@ -344,6 +347,7 @@ def _apply_status(s: Session, rec: PaymentRecord, yk: YkPayment, now: datetime) 
 
 async def check_payment(s: Session, gw: Gateway, rec: PaymentRecord, now: datetime) -> str:
     async with _payment_lock(rec.booking_id):
+        s.flush()
         s.refresh(rec)
         return await _check_payment(s, gw, rec, now)
 

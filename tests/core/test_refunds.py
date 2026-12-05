@@ -204,9 +204,10 @@ async def test_worker_closes_task_and_notifies_once_on_full_success(s, studio, f
     gw.refunds[record.yk_refund_id] = replace(gw.refunds[record.yk_refund_id], status="succeeded")
     later = NOW + timedelta(minutes=1)
     monkeypatch.setattr(workers, "utcnow", lambda: later)
-    assert await workers.tick(SimpleNamespace(factory=factory, gateway=lambda tid: gw)) == {
-        "refund_succeeded": 1
-    }
+    services = SimpleNamespace(
+        factory=factory, gateway=lambda tid: gw, settings=SimpleNamespace(reminder_hours=24)
+    )
+    assert await workers.tick(services) == {"refund_succeeded": 1}
     await check_refund(s, gw, record, later)
     for obj in (booking, task, conv):
         s.refresh(obj)
