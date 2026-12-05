@@ -5,10 +5,16 @@ from __future__ import annotations
 import enum
 from datetime import datetime, time
 
-from sqlalchemy import JSON, CheckConstraint, ForeignKey, String, UniqueConstraint
+from sqlalchemy import JSON, CheckConstraint, ForeignKey, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from bron.db import Base
+
+DEFAULT_POLICY = (
+    "Предоплата засчитывается в стоимость. Перенести запись можно бесплатно. "
+    "При отмене за 24 часа и раньше предоплату вернем. При более поздней отмене или неявке "
+    "предоплата не возвращается. Возврат оформляет владелец, деньги приходят на карту оплаты."
+)
 
 
 class PrepayKind(enum.StrEnum):
@@ -42,6 +48,7 @@ class Tenant(Base):
     yookassa_token_enc: Mapped[str] = mapped_column(default="")
     # Тон и дополнительные правила для агента («обращаться на вы», «без смайликов»).
     agent_notes: Mapped[str] = mapped_column(default="")
+    policy: Mapped[str] = mapped_column(Text, server_default=DEFAULT_POLICY)
 
     services: Mapped[list[Service]] = relationship(back_populates="tenant", cascade="all, delete-orphan")
     staff: Mapped[list[Staff]] = relationship(back_populates="tenant", cascade="all, delete-orphan")

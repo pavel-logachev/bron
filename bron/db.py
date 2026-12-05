@@ -6,6 +6,7 @@ from pathlib import Path
 
 from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+from sqlalchemy.schema import CreateColumn
 
 
 class Base(DeclarativeBase):
@@ -38,6 +39,12 @@ def init_db(engine: Engine) -> None:
     from bron.core import booking, journal, models, payments, refunds, reminders, waitlist  # noqa: F401
 
     Base.metadata.create_all(engine)
+    with engine.begin() as conn:
+        # SQLite: проверка схемы и ALTER под одной блокировкой записи.
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+        if not any(row[1] == "policy" for row in conn.exec_driver_sql("PRAGMA table_info(tenants)")):
+            column = CreateColumn(models.Tenant.__table__.c.policy).compile(dialect=conn.dialect)
+            conn.exec_driver_sql(f"ALTER TABLE tenants ADD COLUMN {column}")
 
 
 @contextmanager

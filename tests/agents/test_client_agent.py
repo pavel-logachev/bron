@@ -114,6 +114,20 @@ async def test_catalog_amounts_are_allowed(factory, setup) -> None:
     assert r.text == "2D стоит 3 500 ₽, предоплата 1 050 ₽"
 
 
+async def test_agent_is_prompted_to_offer_a_distinct_service_in_budget(factory, setup) -> None:
+    ctx, _ = setup
+    llm = ScriptedLLM(
+        [
+            [("find_services", {})],
+            "2D стоит 3 500 ₽. За 2 500 ₽ есть «Уголки» – это другая услуга, акцент только на внешних уголках глаз.",
+        ]
+    )
+    r = await ClientAgent(llm, None).reply(ctx, "Хочу 2D за 2500, можете предложить дешевле?")
+    assert "другая услуга" in llm.seen[0][0]["content"]
+    assert "в бюджете" in llm.seen[0][0]["content"]
+    assert "другая услуга" in r.text and "Уголки" in r.text
+
+
 async def test_amount_corrected_by_model(factory, setup) -> None:
     ctx, _ = setup
     llm = ScriptedLLM(["2D со скидкой 1 234 ₽", "2D стоит 3 500 ₽, предоплата 1 050 ₽, на месте 2 450 ₽"])
@@ -126,6 +140,22 @@ async def test_sum_of_catalog_amounts_is_allowed(factory, setup) -> None:
     llm = ScriptedLLM(["2D и 3D вместе: 3 500 ₽ + 3 900 ₽ = 7 400 ₽"])
     r = await ClientAgent(llm, None).reply(ctx, "сколько 2D и 3D вместе")
     assert r.text.endswith("7 400 ₽")
+
+
+async def test_policy_question_uses_the_business_policy_without_handoff(factory, setup) -> None:
+    from bron.core.models import Tenant
+
+    ctx, _ = setup
+    policy = "При отмене за 48 часов предоплату вернем. При неявке возврата нет."
+    with factory() as s:
+        s.get(Tenant, ctx.tenant_id).policy = policy
+        s.commit()
+    llm = ScriptedLLM([policy])
+    r = await ClientAgent(llm, None).reply(ctx, "Вернете предоплату при отмене и неявке?")
+    assert policy in llm.seen[0][0]["content"]
+    assert r.text == policy
+    with factory() as s:
+        assert s.scalars(select(OwnerTask)).all() == []
 
 
 async def test_model_down_creates_owner_task(factory, setup) -> None:

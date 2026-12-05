@@ -296,6 +296,9 @@ def booking_info(b: Booking, tz: str) -> dict[str, Any]:
     }
     if b.status is BookingStatus.HOLD and b.hold_expires_at:
         info["hold_until"] = from_db(b.hold_expires_at).astimezone(ZoneInfo(tz)).strftime("%H:%M")
+        info["hold_message"] = (
+            f"Держу для вас время до {info['hold_until']}. Запись подтвердится после предоплаты {info['prepay']}."
+        )
     return info
 
 

@@ -16,7 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from bron.config import get_settings
-from bron.core.models import PrepayKind, Service, Staff, Tenant, WorkingHours
+from bron.core.models import DEFAULT_POLICY, PrepayKind, Service, Staff, Tenant, WorkingHours
 from bron.db import init_db, make_engine, make_session_factory, session_scope
 
 RUB = 100
@@ -126,6 +126,7 @@ def seed_yulia(s: Session) -> Tenant:
         vat_code=1,
         owner_secret=secrets.token_urlsafe(16),
         agent_notes="Обращайся на «вы», тепло и коротко. Мастер – Юля.",
+        policy=DEFAULT_POLICY,
     )
     for row in YULIA_SERVICES:
         row = dict(row)
