@@ -217,7 +217,7 @@ class ClientAgent:
             # Одна попытка исправить: модель видит, какие суммы не подтверждены кодом.
             text = await self._correct_amounts(ctx, messages, text, bad, results)
         text = tidy(text)
-        self._save(ctx, user_text, text)
+        self._save(ctx, user_text, text, offered_slots(results, text) if not last_booking else [])
         with ctx.factory() as s:
             conv = s.get(Conversation, ctx.conversation_id)
             booking_id = conv.booking_id if conv else None
@@ -286,12 +286,14 @@ class ClientAgent:
             )
             s.commit()
 
-    def _save(self, ctx: ToolContext, user_text: str, text: str) -> None:
+    def _save(self, ctx: ToolContext, user_text: str, text: str, offers: list[dict] | None = None) -> None:
         with ctx.factory() as s:
             conv = s.get(Conversation, ctx.conversation_id)
             if conv is None:
                 return
             message = {"role": "assistant", "content": text, "booking_id": conv.booking_id}
+            if offers:
+                message["offers"] = offers
             b = s.get(Booking, conv.booking_id) if conv.booking_id else None
             if b is not None and b.tenant_id == ctx.tenant_id:
                 message["booking_start"] = b.start_at.isoformat()
@@ -302,6 +304,28 @@ class ClientAgent:
             ][-HISTORY:]
             conv.updated_at = to_db(ctx.now())
             s.commit()
+
+
+def offered_slots(results: list[dict[str, Any]], text: str, limit: int = 6) -> list[dict[str, str]]:
+    """Окна из последнего get_slots, которые агент назвал в ответе: клиент выберет их кнопкой.
+
+    Берем только названное в тексте, чтобы кнопки не предлагали того, о чем агент не говорил.
+    """
+    found = next((r for r in reversed(results) if "slots" in r and "service" in r), None)
+    if not found:
+        return []
+    offers = []
+    one_day = len({slot["start"][:10] for slot in found["slots"]}) == 1
+    for slot in found["slots"]:
+        time_ = slot["start"][11:16]
+        day = slot["label"].split(", ")[1] if slot["label"].count(", ") == 2 else ""
+        named = time_ in text and (one_day or (day and day in text))
+        if named and all(o["start"] != slot["start"] for o in offers):
+            offers.append({"start": slot["start"], "label": slot["label"], "service": found["service"]})
+        if len(offers) == limit:
+            break
+    # Одно окно – это подтверждение выбора, а не выбор: кнопка только повторит вопрос.
+    return offers if len(offers) > 1 else []
 
 
 def open_conversation(factory, tenant_id: int, channel: Channel, external_id: str, now: datetime) -> int:

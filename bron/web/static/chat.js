@@ -122,10 +122,32 @@
     }
   });
 
+  const WEEKDAY_SHORT = {понедельник: "пн", вторник: "вт", среда: "ср", четверг: "чт", пятница: "пт", суббота: "сб", воскресенье: "вс"};
+  // Окна, которые агент назвал в последнем ответе: клиент выбирает кнопкой, а не печатает время.
+  function showOffers(history, booking) {
+    const box = $("offer-chips");
+    const last = history[history.length - 1];
+    const offers = booking?.status === "hold" ? [] : (last?.role === "assistant" && last.offers) || [];
+    box.replaceChildren();
+    const days = new Set(offers.map((o) => o.start.slice(0, 10)));
+    for (const o of offers) {
+      const b = document.createElement("button");
+      b.type = "button";
+      const time = o.start.slice(11, 16);
+      const wd = WEEKDAY_SHORT[o.label.split(", ")[0]] || "";
+      b.textContent = days.size > 1 ? `${wd} ${o.start.slice(8, 10)}.${o.start.slice(5, 7)}, ${time}`.trim() : time;
+      b.addEventListener("click", () => ask(`Запишите меня: ${o.service}, ${o.label}`));
+      box.append(b);
+    }
+    box.hidden = !offers.length;
+    if (offers.length) $("chips").hidden = true;
+  }
+
   function showState({booking, history}, afterAsk = false) {
     const first = historySnapshot === null;
     const nearEnd = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 24;
     showBooking(booking);
+    showOffers(history, booking);
     const snapshot = JSON.stringify(history);
     if (afterAsk || snapshot !== historySnapshot) {
       const previousTop = messages.scrollTop;
