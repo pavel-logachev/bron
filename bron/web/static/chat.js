@@ -60,8 +60,10 @@
     $("chips").hidden = onHold;
     $("hold-chips").hidden = !onHold;
     box.hidden = !b;
-    if (onHold && !poll) poll = setInterval(refresh, 5000);
-    if (!onHold && poll) { clearInterval(poll); poll = null; }
+    // Пока ждем оплату – опрос чаще; в остальное время редкий, чтобы ответ владельца дошел без перезагрузки.
+    const every = onHold ? 5000 : 15000;
+    if (poll && poll.every !== every) { clearInterval(poll.id); poll = null; }
+    if (!poll) poll = {id: setInterval(refresh, every), every};
     if (!b) return;
 
     $("b-title").textContent = b.service;

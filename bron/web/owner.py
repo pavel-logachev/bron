@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from bron.agents.tools import local_label
 from bron.agents.tools import rub as agent_rub
 from bron.core.booking import Booking, BookingStatus
-from bron.core.journal import AgentStep, OwnerTask, OwnerTaskKind
+from bron.core.journal import AgentStep, Conversation, OwnerTask, OwnerTaskKind
 from bron.core.models import Tenant
 from bron.core.payments import PaymentRecord, PaymentStatus
 from bron.core.refunds import (
@@ -230,6 +230,7 @@ def owner_state(request: Request, slug: str, x_owner_key: str = Header(default="
                     "created": from_db(task.created_at).astimezone(ZoneInfo(tz)).strftime("%d.%m %H:%M"),
                     "booking": _booking_row(b, tz) if b else None,
                     "refund": refund,
+                    "can_reply": _reply_target(s, task, t.id) is not None,
                 }
             )
         steps = list(
@@ -343,6 +344,42 @@ async def owner_refund(
             "amount": rub(refund.amount_kop),
             "yk_refund_id": refund.yk_refund_id,
         }
+
+
+def _reply_target(s: Session, task: OwnerTask, tenant_id: int) -> Conversation | None:
+    # Ответ доходит до клиента только в веб-чате: там он увидит его в истории.
+    conv = s.get(Conversation, task.conversation_id) if task.conversation_id else None
+    return conv if conv is not None and conv.tenant_id == tenant_id and conv.channel == "chat" else None
+
+
+class ReplyIn(BaseModel):
+    text: str = Field(min_length=1, max_length=1000)
+
+
+@router.post("/api/owner/{slug}/tasks/{task_id}/reply")
+def owner_reply(
+    request: Request, slug: str, task_id: int, body: ReplyIn, x_owner_key: str = Header(default="")
+) -> dict[str, str]:
+    """Ответ владельца уходит в чат клиента, из которого пришла задача, и закрывает задачу."""
+    services: Services = request.app.state.services
+    t = _tenant(services, slug, x_owner_key)
+    text = body.text.strip()
+    if not text:
+        raise HTTPException(422, "Напишите ответ")
+    with services.factory() as s:
+        task = s.get(OwnerTask, task_id)
+        if task is None or task.tenant_id != t.id:
+            raise HTTPException(404, "Задача не найдена")
+        conv = _reply_target(s, task, t.id)
+        if conv is None:
+            raise HTTPException(409, "У этой задачи нет диалога с клиентом")
+        now = to_db(utcnow())
+        conv.messages = [*(conv.messages or []), {"role": "assistant", "content": f"{t.name}: {text}"}]
+        conv.updated_at = now
+        task.status = "done"
+        task.resolved_at = now
+        s.commit()
+    return {"status": "sent"}
 
 
 @router.post("/api/owner/{slug}/tasks/{task_id}/dismiss")

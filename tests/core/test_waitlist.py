@@ -153,3 +153,18 @@ def test_expiry_and_racing_hold_leave_only_queue_booking(factory, s, studio) -> 
             )
         ).one()
         assert active.id == offered.offered_booking_id
+
+
+def test_interval_shorter_than_service_is_rejected(s, studio) -> None:
+    # Двухчасовой визит не поместится в 30 минут: такая заявка никогда бы не сработала.
+    service = s.scalars(select(Service).where(Service.duration_min >= 90)).first()
+    client = add_client(s, studio)
+    day = NOW.date() + timedelta(days=2)
+    try:
+        join_waitlist(s, studio, service, client, day, NOW, time_from=time(13), time_to=time(13, 30))
+    except BookingError as e:
+        assert e.code == "invalid_time_range" and str(service.duration_min) in e.message
+    else:
+        raise AssertionError("интервал короче услуги принят")
+    entry = join_waitlist(s, studio, service, client, day, NOW, time_from=time(13), time_to=time(18))
+    assert entry.time_to == time(18)

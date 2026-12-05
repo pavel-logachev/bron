@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from contextlib import suppress
 from functools import cached_property, partial
+from time import monotonic
 
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -25,6 +26,7 @@ class Services:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._gateways: dict[int, YooKassaMCP] = {}
+        self._journal_reads: dict[tuple[int, str], float] = {}
 
     @cached_property
     def factory(self) -> sessionmaker[Session]:
@@ -83,6 +85,13 @@ class Services:
     ) -> None:
         # Вызов MCP ЮKassa может идти внутри открытой транзакции брони: пишем журнал из потока,
         # он дождется освобождения базы и не задержит сам платеж. Аргументы не храним – там чек.
+        # Фоновая проверка оплат читает статус каждые несколько секунд: успешные чтения пишем
+        # не чаще раза в минуту, иначе они вытеснят из журнала все остальное.
+        if ok and name.startswith("get_"):
+            now = monotonic()
+            if now - self._journal_reads.get((tenant_id, name), -60.0) < 60:
+                return
+            self._journal_reads[(tenant_id, name)] = now
         step = {
             "tenant_id": tenant_id,
             "kind": "yookassa",

@@ -80,6 +80,17 @@ def join_waitlist(
         raise BookingError("invalid_time_range", "Укажите местное время без часового пояса")
     if time_from and time_to and time_from >= time_to:
         raise BookingError("invalid_time_range", "Конец интервала должен быть позже начала")
+    if (
+        time_from
+        and time_to
+        and datetime.combine(date, time_to) - datetime.combine(date, time_from)
+        < timedelta(minutes=service.duration_min)
+    ):
+        # Визит должен целиком поместиться в интервал, иначе заявка никогда не сработает.
+        raise BookingError(
+            "invalid_time_range",
+            f"Интервал короче услуги ({service.duration_min} мин): визит должен поместиться в него целиком",
+        )
     with _booking_lock:
         if conversation_id is not None:
             conv = s.get(Conversation, conversation_id)

@@ -459,12 +459,13 @@ async def handoff(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
                 tenant_id=ctx.tenant_id,
                 kind=OwnerTaskKind.HANDOFF,
                 booking_id=conv.booking_id,
+                conversation_id=conv.id,
                 text=str(args.get("reason") or "Клиент просит администратора")[:500],
                 created_at=to_db(ctx.now()),
             )
         )
         s.commit()
-    return {"ok": True, "note": "Владелец получит сообщение и ответит сам"}
+    return {"ok": True, "note": "Владелец получит вопрос и ответит клиенту здесь, в этом чате"}
 
 
 def fn(

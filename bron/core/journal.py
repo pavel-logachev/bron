@@ -64,6 +64,8 @@ class OwnerTask(Base):
     kind: Mapped[OwnerTaskKind]
     booking_id: Mapped[int | None] = mapped_column(ForeignKey("bookings.id"), default=None)
     payment_id: Mapped[int | None] = mapped_column(default=None)
+    # Диалог клиента, из которого пришла задача: владелец отвечает в него прямо из кабинета.
+    conversation_id: Mapped[int | None] = mapped_column(default=None)
     text: Mapped[str] = mapped_column(default="")
     status: Mapped[str] = mapped_column(String(16), default="open")  # open | done | dismissed
     created_at: Mapped[datetime]
