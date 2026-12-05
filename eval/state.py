@@ -8,7 +8,7 @@ from datetime import date, datetime, time, timedelta
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict, Field, NaiveDatetime
+from pydantic import BaseModel, ConfigDict, Field, NaiveDatetime, ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -83,6 +83,10 @@ class StateSpec(Spec):
     days_off: list[date] = Field(default_factory=list)
 
 
+def _schema_errors(error: ValidationError) -> str:
+    return "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in error.errors()[:5])
+
+
 class FixtureStateError(Exception):
     """Модель вернула недостающие или противоречивые данные снимка."""
 
@@ -148,19 +152,24 @@ async def parse_state(
     async def parse() -> StateSpec:
         if llm is None:
             raise FixtureModelMissing
-        reply = await llm.chat(
-            [
-                {"role": "system", "content": f"{STATE_PROMPT}\nСтенд: {anchor}"},
-                {"role": "user", "content": text},
-            ],
-            [STATE_TOOL],
-            temperature=0.0,
-            max_tokens=8000,
-        )
-        call = next((call for call in reply.tool_calls if call.name == "save_state"), None)
-        if call is None:
-            raise FixtureStateError
-        return StateSpec.model_validate(call.arguments)
+        messages = [
+            {"role": "system", "content": f"{STATE_PROMPT}\nСтенд: {anchor}"},
+            {"role": "user", "content": text},
+        ]
+        # Модель иногда отвечает текстом или ломает схему: даем две повторные попытки с причиной.
+        for attempt in range(3):
+            reply = await llm.chat(messages, [STATE_TOOL], temperature=0.0, max_tokens=8000)
+            call = next((call for call in reply.tool_calls if call.name == "save_state"), None)
+            if call is None:
+                hint = "Ответ без вызова save_state. Вызови save_state."
+            else:
+                try:
+                    return StateSpec.model_validate(call.arguments)
+                except ValidationError as error:
+                    hint = f"Аргументы save_state не прошли схему: {_schema_errors(error)}. Вызови save_state снова."
+            if attempt < 2:
+                messages = [*messages[:2], {"role": "user", "content": f"{text}\n\n{hint}"}]
+        raise FixtureStateError
 
     return await cache.get(
         f"state-v1/{_digest(anchor)}",
