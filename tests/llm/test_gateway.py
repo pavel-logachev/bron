@@ -3,7 +3,13 @@ import json
 import httpx
 import pytest
 
+from bron.llm import gateway
 from bron.llm.gateway import LLM, LLMError
+
+
+@pytest.fixture(autouse=True)
+def no_retry_delay(monkeypatch):
+    monkeypatch.setattr(gateway, "RETRY_DELAY", 0)
 
 
 def make(handler, journal=None, fallback="glm-5.4/latest") -> LLM:
@@ -77,6 +83,33 @@ async def test_fallback_on_error() -> None:
     r = await make(handler).chat([{"role": "user", "content": "привет"}])
     assert r.model == "glm-5.4/latest"
     assert r.content == "Здравствуйте!"
+
+
+async def test_timeout_retried_on_same_model_before_fallback() -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content)["model"])
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("slow")
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Да"}}], "usage": {}})
+
+    r = await make(handler).chat([{"role": "user", "content": "привет"}])
+    assert r.model == "deepseek-v4.1-flash/latest" and len(calls) == 2
+
+
+async def test_client_error_not_retried() -> None:
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(json.loads(request.content)["model"])
+        if "deepseek" in calls[-1]:
+            return httpx.Response(400, text="bad request")
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Да"}}], "usage": {}})
+
+    r = await make(handler).chat([{"role": "user", "content": "привет"}])
+    assert r.model == "glm-5.4/latest"
+    assert [m.split("/")[-2] for m in calls] == ["deepseek-v4.1-flash", "glm-5.4"]
 
 
 async def test_all_models_down() -> None:
