@@ -200,3 +200,12 @@ def test_every_agent_and_mcp_tool_has_journal_label() -> None:
     _, payment_schemas = payment_tools(lambda _: None)
     names = {s["function"]["name"] for s in [*BASE_SCHEMAS, *payment_schemas]} | {t["name"] for t in TOOLS}
     assert names - STEP_RU.keys() == set()
+
+
+def test_every_owner_tool_has_journal_label() -> None:
+    from bron.agents.owner_actions import PROPOSAL_SCHEMAS
+    from bron.agents.owner_tools import SCHEMAS
+    from bron.web.owner import OWNER_STEP_RU
+
+    names = {s["function"]["name"] for s in [*SCHEMAS, *PROPOSAL_SCHEMAS]}
+    assert names == OWNER_STEP_RU.keys()

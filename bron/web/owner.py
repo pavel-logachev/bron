@@ -73,6 +73,18 @@ STEP_RU = {
     "pay_with_saved_card": "списал предоплату с сохраненной карты",
     "get_balance_link": "выдал ссылку на остаток",
 }
+# Инструменты помощника владельца: в журнале подписаны отдельно от ИИ-администратора клиентов.
+OWNER_STEP_RU = {
+    "list_bookings": "посмотрел записи",
+    "find_client": "нашел клиента",
+    "list_payments": "проверил оплаты в ЮKassa",
+    "list_tasks": "посмотрел задачи",
+    "money_summary": "посчитал деньги по ЮKassa",
+    "receipts_for": "проверил чеки в ЮKassa",
+    "propose_refund": "подготовил возврат на подтверждение",
+    "propose_cancel_booking": "подготовил отмену на подтверждение",
+    "propose_time_off": "подготовил закрытие времени на подтверждение",
+}
 
 
 class RefundIn(BaseModel):
@@ -216,8 +228,12 @@ def owner_state(request: Request, slug: str, x_owner_key: str = Header(default="
         step_rows = [
             {
                 "time": from_db(x.created_at).astimezone(ZoneInfo(tz)).strftime("%H:%M:%S"),
-                "who": "ИИ-помощник покупателя через\u00a0MCP" if x.kind == "mcp" else "ИИ-администратор",
-                "what": STEP_RU.get(x.name, x.name),
+                "who": "ИИ-помощник покупателя через\u00a0MCP"
+                if x.kind == "mcp"
+                else "Помощник владельца"
+                if x.name in OWNER_STEP_RU
+                else "ИИ-администратор",
+                "what": OWNER_STEP_RU.get(x.name) or STEP_RU.get(x.name, x.name),
                 "tool": x.name,
                 "ok": x.ok,
             }
