@@ -420,3 +420,55 @@ def test_find_client_by_phone_and_list_only_open_tasks(owner_agent) -> None:
     results = [json.loads(m["content"]) for m in llm.seen[-1] if m["role"] == "tool"]
     assert results[0]["clients"][0]["bookings"][0]["booking_id"] == bid
     assert [task["text"] for task in results[1]["tasks"]] == ["Перенести"]
+
+
+async def test_list_payments_refreshes_status_and_totals(owner_agent) -> None:
+    api, services, gw, tid = owner_agent
+    with services.factory() as s:
+        t = s.get(Tenant, tid)
+        anya = book(s, t, client=add_anya(s, tid))
+        other = book(s, t, client=add_anya(s, tid, phone="79100003344"), start=at(17))
+        await get_or_create_link(s, gw, anya, NOW)
+        await get_or_create_link(s, gw, other, NOW)
+        paid_id = (
+            s.scalars(select(PaymentRecord).where(PaymentRecord.booking_id == anya.id)).one().yk_payment_id
+        )
+        anya_id = anya.id
+    gw.pay(paid_id)  # Оплата прошла в ЮKassa, а у нас статус еще старый.
+    llm = ScriptedLLM(
+        [[("list_payments", {"date_from": "2026-12-05", "date_to": "2026-12-05"})], "Аня оплатила."]
+    )
+    services.llm = llm
+    api.post(AGENT, json={"text": "кто оплатил сегодня?"})
+    result = tool_result(llm)
+    assert result["totals"]["paid"] == 1 and result["totals"]["unpaid"] == 1
+    paid_row = next(r for r in result["payments"] if r["booking_id"] == anya_id)
+    assert paid_row["status_text"] == "оплачен" and paid_row["status_checked_now"]
+    assert paid_row["booking_status"] == "оплачена"
+    with services.factory() as s:
+        assert s.get(Booking, anya_id).status is BookingStatus.PAID
+
+
+def test_bookings_totals_separate_statuses(owner_agent) -> None:
+    api, services, _, tid = owner_agent
+    with services.factory() as s:
+        t = s.get(Tenant, tid)
+        book(s, t, client=add_anya(s, tid))
+    llm = ScriptedLLM(
+        [[("list_bookings", {"date_from": "2026-12-06", "date_to": "2026-12-06"})], "Одна запись."]
+    )
+    services.llm = llm
+    api.post(AGENT, json={"text": "загрузка на завтра"})
+    totals = tool_result(llm)["totals"]
+    assert totals["bookings"] == 1 and totals["waiting_payment"] == 1 and totals["paid_bookings"] == 0
+    assert totals["by_status"] == {"ждет оплаты": 1}
+
+
+def test_owner_may_repeat_amount_from_previous_answer(owner_agent) -> None:
+    api, services, _, _ = owner_agent
+    services.llm = ScriptedLLM(["Повторяю: 900 ₽."])
+    with services.factory() as s:
+        conv = s.scalars(select(Conversation).where(Conversation.channel == Channel.OWNER.value)).first()
+        assert conv is None
+    api.post(AGENT, json={"text": "напомни, там было 900 ₽?"})
+    assert api.get(AGENT).json()["messages"][-1]["content"] == "Повторяю: 900 ₽."

@@ -19,6 +19,7 @@ from bron.agents.owner_tools import (
     ToolInputError,
     find_client,
     list_bookings,
+    list_payments,
     list_tasks,
     money_summary,
     receipts_for,
@@ -40,6 +41,9 @@ def system_prompt(t: Tenant, now: datetime) -> str:
 Сейчас {WEEKDAYS_FULL[local.weekday()]} {local.day} {MONTHS[local.month - 1]} {local:%Y %H:%M}, часовой пояс {t.timezone}.
 Ближайшие дни: {_days_hint(now, t.timezone)}.
 Сам читай записи, задачи, оплаты, возвраты и чеки через инструменты.
+Кто оплатил или не оплатил, сколько ждет оплаты – list_payments: он заново проверяет неоплаченные в ЮKassa. Записи и загрузка по дате визита – list_bookings, его totals уже разделяют статусы, не смешивай оплаченные, ждущие оплаты и снятые. Деньги, фактически поступившие в ЮKassa, – money_summary.
+Спорные случаи (оплата после снятия брони, старая ссылка, просьба о возврате) – list_tasks. Решение по деньгам принимает владелец: предложи вариант, но не решай за него.
+Называй клиентов по имени, суммы и итоги бери из totals инструментов.
 Для «верни Ане предоплату» вызови propose_refund с query «Аня». Если найдено несколько клиентов или записей, попроси уточнить и не выбирай сама. Номер записи передавай только если он однозначно известен.
 «В субботу с 12 до 15 занята» – подготовь закрытие с 12:00 до 15:00 в ближайшую субботу, когда этот интервал еще не начался, если владелец не указал другую дату.
 «За неделю» без уточнения – последние семь местных дат, с {first.isoformat()} по {local.date().isoformat()} включительно.
@@ -101,6 +105,7 @@ class OwnerAgent:
         self.tools = {
             "list_bookings": list_bookings,
             "find_client": find_client,
+            "list_payments": partial(list_payments, gateway_for=gateway_for),
             "list_tasks": list_tasks,
             "money_summary": partial(money_summary, gateway_for=gateway_for),
             "receipts_for": partial(receipts_for, gateway_for=gateway_for),
@@ -135,11 +140,14 @@ class OwnerAgent:
             conv = s.get(Conversation, ctx.conversation_id)
             if t is None or conv is None or conv.tenant_id != t.id or conv.channel != Channel.OWNER.value:
                 raise ValueError("Нет диалога владельца для этого бизнеса")
+            history = (conv.messages or [])[-HISTORY:]
             messages = [
                 {"role": "system", "content": system_prompt(t, ctx.now())},
-                *(conv.messages or [])[-HISTORY:],
+                *history,
                 {"role": "user", "content": text},
             ]
+        # Суммы из уже проверенных ответов и из слов владельца можно повторять.
+        known = amounts_in(text) | amounts_in(" ".join(str(m.get("content") or "") for m in history))
         results: list[dict] = []
         proposals: dict[int, dict] = {}
         clarification = ""
@@ -198,7 +206,7 @@ class OwnerAgent:
                 messages.append(
                     {"role": "tool", "tool_call_id": c.id, "content": json.dumps(result, ensure_ascii=False)}
                 )
-        if amounts_in(reply) - allowed_amounts(results):
+        if amounts_in(reply) - allowed_amounts(results) - known:
             self._log(ctx, "check", "amounts", False, {})
             reply = "Не удалось подтвердить сумму по данным инструментов. Попробуйте еще раз."
         if proposals:

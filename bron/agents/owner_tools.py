@@ -10,10 +10,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
 from bron.agents.tools import MONTHS, ToolContext, fn, local_label, normalize_phone, rub
-from bron.core.booking import Booking
+from bron.core.booking import Booking, BookingStatus
 from bron.core.journal import OwnerTask
 from bron.core.models import Client, Tenant
-from bron.core.payments import PaymentRecord
+from bron.core.payments import PaymentRecord, PaymentStatus, check_payment
 from bron.core.refunds import _pages, _utc_iso
 from bron.core.timeutil import from_db, to_db
 from bron.yookassa.client import YooKassaMCP
@@ -56,6 +56,23 @@ def booking_query(tenant_id: int):
     )
 
 
+BOOKING_STATUS_TEXT = {
+    BookingStatus.HOLD: "ждет оплаты",
+    BookingStatus.PAID: "оплачена",
+    BookingStatus.EXPIRED: "снята без оплаты",
+    BookingStatus.CANCELLED: "отменена",
+    BookingStatus.CANCEL_REQUESTED: "клиент просит отмену",
+    BookingStatus.REFUNDED: "деньги возвращены",
+    BookingStatus.DONE: "визит состоялся",
+}
+PAYMENT_STATUS_TEXT = {
+    PaymentStatus.PENDING: "не оплачен",
+    PaymentStatus.WAITING_FOR_CAPTURE: "ждет подтверждения",
+    PaymentStatus.SUCCEEDED: "оплачен",
+    PaymentStatus.CANCELED: "отменен",
+}
+
+
 def booking_rows(s: Session, tenant: Tenant, bookings: list[Booking]) -> list[dict]:
     payments: dict[int, list[dict]] = {}
     for p in s.scalars(
@@ -67,6 +84,7 @@ def booking_rows(s: Session, tenant: Tenant, bookings: list[Booking]) -> list[di
             {
                 "purpose": p.purpose.value,
                 "status": p.status.value,
+                "status_text": PAYMENT_STATUS_TEXT[p.status],
                 "amount": rub(p.amount_kop),
                 "superseded": p.superseded,
             }
@@ -78,6 +96,7 @@ def booking_rows(s: Session, tenant: Tenant, bookings: list[Booking]) -> list[di
             "service": b.service.name,
             "label": local_label(from_db(b.start_at), tenant.timezone),
             "status": b.status.value,
+            "status_text": BOOKING_STATUS_TEXT[b.status],
             "prepay": rub(b.prepay_kop),
             "payments": payments.get(b.id, []),
         }
@@ -92,7 +111,94 @@ async def list_bookings(ctx: ToolContext, args: dict[str, Any]) -> dict:
         bookings = list(
             s.scalars(booking_query(t.id).where(Booking.start_at >= start, Booking.start_at < end))
         )
-        return {"period": period_label(first, last), "bookings": booking_rows(s, t, bookings)}
+        rows = booking_rows(s, t, bookings)
+        counts: dict[str, int] = {}
+        for b in bookings:
+            counts[BOOKING_STATUS_TEXT[b.status]] = counts.get(BOOKING_STATUS_TEXT[b.status], 0) + 1
+        paid = [b for b in bookings if b.status in (BookingStatus.PAID, BookingStatus.DONE)]
+        waiting = [b for b in bookings if b.status is BookingStatus.HOLD]
+        return {
+            "period": period_label(first, last),
+            "totals": {
+                "bookings": len(bookings),
+                "by_status": counts,
+                "paid_bookings": len(paid),
+                "waiting_payment": len(waiting),
+                "waiting_prepay": rub(sum(b.prepay_kop for b in waiting)),
+            },
+            "bookings": rows,
+        }
+
+
+async def list_payments(ctx: ToolContext, args: dict, gateway_for: Callable[[int], YooKassaMCP]) -> dict:
+    """Платежи по записям за период со свежим статусом из ЮKassa для неоплаченных."""
+    with ctx.factory() as s:
+        t = s.get(Tenant, ctx.tenant_id)
+        first, last, start, end = date_range(args, t.timezone)
+        records = list(
+            s.scalars(
+                select(PaymentRecord)
+                .where(
+                    PaymentRecord.tenant_id == t.id,
+                    PaymentRecord.created_at >= start,
+                    PaymentRecord.created_at < end,
+                )
+                .order_by(PaymentRecord.created_at, PaymentRecord.id)
+            )
+        )
+        unverified: set[int] = set()
+        open_statuses = (PaymentStatus.PENDING, PaymentStatus.WAITING_FOR_CAPTURE)
+        to_check = [r for r in records if r.status in open_statuses and r.yk_payment_id][:20]
+        if to_check:
+            gw = gateway_for(t.id)
+            for rec in to_check:
+                try:
+                    await check_payment(s, gw, rec, ctx.now())
+                except Exception:  # Статус останется прежним, модель узнает, что он не проверен.
+                    s.rollback()
+                    unverified.add(rec.id)
+            for rec in records:
+                s.refresh(rec)
+        rows = []
+        totals = {"paid": 0, "paid_sum": 0, "unpaid": 0, "unpaid_sum": 0, "canceled": 0}
+        for rec in records:
+            b = rec.booking
+            if rec.status is PaymentStatus.SUCCEEDED:
+                totals["paid"] += 1
+                totals["paid_sum"] += rec.amount_kop
+            elif rec.status in open_statuses:
+                totals["unpaid"] += 1
+                totals["unpaid_sum"] += rec.amount_kop
+            else:
+                totals["canceled"] += 1
+            rows.append(
+                {
+                    "booking_id": b.id,
+                    "client": b.client.name or "без имени",
+                    "phone_last4": b.client.phone[-4:] if b.client.phone else None,
+                    "service": b.service.name,
+                    "visit": local_label(from_db(b.start_at), t.timezone),
+                    "booking_status": BOOKING_STATUS_TEXT[b.status],
+                    "purpose": rec.purpose.value,
+                    "amount": rub(rec.amount_kop),
+                    "status_text": PAYMENT_STATUS_TEXT[rec.status],
+                    "status_checked_now": rec.id in {r.id for r in to_check} - unverified,
+                    "status_unverified": rec.id in unverified,
+                    "created": local_label(from_db(rec.created_at), t.timezone),
+                    "old_link": rec.superseded,
+                }
+            )
+        return {
+            "period": period_label(first, last),
+            "totals": {
+                "paid": totals["paid"],
+                "paid_sum": rub(totals["paid_sum"]),
+                "unpaid": totals["unpaid"],
+                "unpaid_sum": rub(totals["unpaid_sum"]),
+                "canceled": totals["canceled"],
+            },
+            "payments": rows,
+        }
 
 
 def booking_id(args: dict) -> int:
@@ -288,14 +394,25 @@ PERIOD = {
 CLIENT_QUERY = {"type": "string", "description": "Имя в именительном падеже или часть телефона"}
 BOOKING_ID = {"type": "integer", "description": "Номер записи из результатов инструментов"}
 SCHEMAS = [
-    fn("list_bookings", "Записи, клиенты, статусы и оплаты за период", PERIOD, list(PERIOD)),
+    fn(
+        "list_bookings",
+        "Записи за период по дате визита: клиенты, статусы, оплаты и итоги по статусам",
+        PERIOD,
+        list(PERIOD),
+    ),
     fn(
         "find_client",
         "Найти клиента и его записи по имени или части телефона",
         {"query": CLIENT_QUERY},
         ["query"],
     ),
-    fn("list_tasks", "Открытые задачи владельца", {}),
+    fn(
+        "list_payments",
+        "Платежи по записям за период: кто оплатил, кто не оплатил, суммы и итоги. Неоплаченные проверяет в ЮKassa заново",
+        PERIOD,
+        list(PERIOD),
+    ),
+    fn("list_tasks", "Открытые задачи владельца: поздние оплаты, просьбы о возврате, спорные платежи", {}),
     fn(
         "money_summary",
         "Итоги получено, возвращено, чистыми и число оплаченных записей за период из ЮKassa. Отдельно операции без записи в общем магазине",
