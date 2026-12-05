@@ -66,7 +66,9 @@
 
     $("b-title").textContent = b.service;
     $("b-time").textContent = tidy(b.label).replace(/(\d+) (?=[а-я]+,)/, "$1\u00a0");
-    const [label, cls] = STATUS[b.status] || [b.status, ""];
+    const [label0, cls] = STATUS[b.status] || [b.status, ""];
+    const prepaidOnly = b.status === "paid" && b.pay_on_site && !/^0\D/.test(b.pay_on_site);
+    const label = prepaidOnly ? "Предоплата внесена" : label0;
     const badge = $("b-status");
     badge.textContent = label;
     badge.className = `badge ${cls}`;
@@ -86,7 +88,34 @@
       pay.href = b.payment_url;
       pay.textContent = tidy(`Оплатить ${b.payment_amount}`);
     }
+    const saveWrap = $("b-save-wrap");
+    const save = $("b-save");
+    saveWrap.hidden = !onHold || !b.payment_url || !b.save_card;
+    save.checked = b.save_card === "on";
+    save.disabled = b.save_card === "on";
+    $("b-save-text").textContent = b.save_card === "on"
+      ? "Карта сохранится после оплаты"
+      : "Запомнить карту для следующих записей";
   }
+
+  $("b-save").addEventListener("change", async (e) => {
+    const box = e.target;
+    if (!box.checked || busy) { box.checked = false; return; }
+    box.disabled = true;
+    try {
+      const r = await fetch(`/api/t/${slug}/save-card`, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({session: sid}),
+      });
+      if (!r.ok) throw new Error(String(r.status));
+      showState(await r.json());
+    } catch (_) {
+      box.checked = false;
+      box.disabled = false;
+      add("Не получилось подготовить оплату с сохранением карты. Оплатить можно и без этого.", "bot");
+    }
+  });
 
   function showState({booking, history}, afterAsk = false) {
     const first = historySnapshot === null;

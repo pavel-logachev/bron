@@ -225,7 +225,7 @@ async def test_payment_link_tool_and_paid_check(factory, setup) -> None:
         assert s.scalars(select(Booking)).one().status is BookingStatus.PAID
 
 
-async def test_first_link_offers_card_saving_once_and_yes_saves_card(factory, setup) -> None:
+async def test_chat_link_has_no_card_offer_in_text(factory, setup) -> None:
     from bron.agents.client import SAVE_CARD_OFFER
     from bron.agents.payment_tools import payment_tools
     from tests.core.test_payments import FakeGateway
@@ -244,11 +244,8 @@ async def test_first_link_offers_card_saving_once_and_yes_saves_card(factory, se
     agent = ClientAgent(llm, None, tools, schemas)
     r = await agent.reply(ctx, "2D в воскресенье в 14, Аня 89100001122")
     assert r.text.startswith("Держу для вас время до") and "Записала" not in r.text
-    assert r.text.endswith(SAVE_CARD_OFFER) and gw.created[0]["save_payment_method"] is None
-    llm.script = [[("get_payment_link", {"save_card": True})], "Ссылка"]
-    r = await agent.reply(ctx, "да")
-    assert gw.created[-1]["save_payment_method"] == "optional"
-    assert SAVE_CARD_OFFER not in r.text
+    # В веб-чате согласие на сохранение карты – галочка в карточке, не реплика.
+    assert SAVE_CARD_OFFER not in r.text and gw.created[0]["save_payment_method"] is None
 
 
 @pytest.mark.parametrize(
