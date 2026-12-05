@@ -9,3 +9,15 @@ def test_health(tmp_path) -> None:
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
+
+
+def test_access_log_hides_owner_key() -> None:
+    import logging
+
+    from bron.main import _RedactKeys
+
+    rec = logging.LogRecord(
+        "uvicorn.access", 20, "", 0, '%s - "%s %s"', ("1.2.3.4", "GET", "/owner/yulia?key=SECRET&x=1"), None
+    )
+    _RedactKeys().filter(rec)
+    assert "SECRET" not in rec.getMessage() and "key=***" in rec.getMessage()
