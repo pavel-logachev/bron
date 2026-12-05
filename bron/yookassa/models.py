@@ -17,6 +17,7 @@ class Payment:
     confirmation_url: str | None = None
     payment_method_id: str | None = None
     created_at: datetime | None = None
+    payment_method_saved: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)

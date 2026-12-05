@@ -49,7 +49,10 @@ async def test_tick_offers_expired_hold_to_first_matching_client(factory, s, stu
     now = NOW + timedelta(minutes=15)
     monkeypatch.setattr(workers, "utcnow", lambda: now)
     gw.pay("pay-0001")
-    assert await workers.tick(SimpleNamespace(factory=factory, gateway=lambda _: gw)) == {
+    services = SimpleNamespace(
+        factory=factory, gateway=lambda _: gw, settings=SimpleNamespace(reminder_hours=24)
+    )
+    assert await workers.tick(services) == {
         "expired": 1,
         "late_payment": 1,
     }
@@ -81,7 +84,10 @@ async def test_tick_offers_expired_hold_to_first_matching_client(factory, s, stu
         )
         await get_or_create_link(check, gw, b, now)
         gw.pay("pay-0002")
-    assert await workers.tick(SimpleNamespace(factory=factory, gateway=lambda _: gw)) == {"paid": 1}
+    services = SimpleNamespace(
+        factory=factory, gateway=lambda _: gw, settings=SimpleNamespace(reminder_hours=24)
+    )
+    assert await workers.tick(services) == {"paid": 1}
     with factory() as check:
         assert check.get(WaitlistEntry, entry.id).status.value == "booked"
 
