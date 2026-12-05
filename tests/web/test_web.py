@@ -53,3 +53,10 @@ def test_static_assets(client) -> None:
     c, _ = client
     assert c.get("/static/chat.js").status_code == 200
     assert c.get("/static/style.css").status_code == 200
+
+
+def test_hidden_attribute_beats_class_display(client) -> None:
+    # Кнопка «Оплатить» имеет display: block; после оплаты ее скрывает атрибут hidden.
+    c, _ = client
+    css = c.get("/static/style.css").text
+    assert "[hidden] { display: none !important; }" in css

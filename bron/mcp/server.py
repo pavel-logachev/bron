@@ -327,7 +327,7 @@ class BusinessMcp:
                 b is None
                 or b.tenant_id != tenant.id
                 or not key
-                or not secrets.compare_digest(b.access_key, key)
+                or not secrets.compare_digest(b.access_key.encode(), key.encode("utf-8", "replace"))
             ):
                 raise McpError(-32602, "Бронь не найдена или неверный access_key")
             conv = s.scalars(

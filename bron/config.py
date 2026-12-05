@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     env: str = "dev"
     database_path: str = "data/bron.db"
     public_url: str = "http://localhost:8000"
+    reminder_hours: float = Field(default=24, ge=0, allow_inf_nan=False)
 
     # Ключ шифрования токенов ЮKassa в базе (Fernet).
     secret_key: SecretStr = SecretStr("")

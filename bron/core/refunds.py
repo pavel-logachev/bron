@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import enum
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
@@ -282,6 +283,51 @@ def _apply_refund(
     return record.status
 
 
+async def sync_remote_refunds(s: Session, gw: RefundGateway, payment: PaymentRecord, now: datetime) -> int:
+    """Учитывает возвраты, сделанные мимо «Брони», например в личном кабинете ЮKassa.
+
+    Без этого остаток к возврату завышен, и ЮKassa отклонит возврат на полную сумму.
+    """
+    if not payment.yk_payment_id:
+        return 0
+    known = set(s.scalars(select(RefundRecord.yk_refund_id).where(RefundRecord.yk_refund_id.is_not(None))))
+    ours = set(
+        s.scalars(
+            select(RefundRecord.request_key).where(
+                RefundRecord.payment_id == payment.id, RefundRecord.yk_refund_id.is_(None)
+            )
+        )
+    )
+    added = 0
+    async for remote in _pages(
+        lambda cursor: gw.list_refunds(payment_id=payment.yk_payment_id, cursor=cursor)
+    ):
+        if (
+            remote.id in known
+            or remote.payment_id != payment.yk_payment_id
+            or remote.status not in (RefundStatus.PENDING, RefundStatus.SUCCEEDED)
+            or any(key in (remote.description or "") for key in ours)
+        ):
+            continue
+        s.add(
+            RefundRecord(
+                tenant_id=payment.tenant_id,
+                booking_id=payment.booking_id,
+                payment_id=payment.id,
+                yk_refund_id=remote.id,
+                amount_kop=remote.amount_kop,
+                status=RefundStatus(remote.status),
+                reason="Возврат вне «Брони» (кабинет ЮKassa)",
+                created_at=to_db(now),
+                checked_at=to_db(now),
+            )
+        )
+        added += 1
+    if added:
+        s.commit()
+    return added
+
+
 async def refund_payment(
     s: Session,
     gw: RefundGateway,
@@ -291,6 +337,9 @@ async def refund_payment(
     reason: str,
 ) -> RefundRecord:
     """Выполняет подтвержденное действие владельца. Не вызывать из инструментов клиента."""
+    # Без связи остаток проверит ЮKassa, отказ вернется владельцу понятной ошибкой.
+    with contextlib.suppress(Transport):
+        await sync_remote_refunds(s, gw, payment_record, now)
     record, receipt, payment_id = _reserve(s, payment_record, amount_kop, now, reason)
     try:
         remote = await gw.create_refund(
