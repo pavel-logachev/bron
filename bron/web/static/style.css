@@ -1,0 +1,132 @@
+:root {
+  --bg: #f6f3f1;
+  --card: #ffffff;
+  --ink: #1f1a1c;
+  --muted: #6d6468;
+  --line: #e7e1de;
+  --accent: #8a3b62;
+  --accent-ink: #ffffff;
+  --accent-soft: #f4e8ee;
+  --ok: #1f7a4d;
+  --ok-soft: #e5f3ec;
+  --wait: #8a5a00;
+  --wait-soft: #fbf1dc;
+  --off: #8b8487;
+  --radius: 18px;
+  font-size: 17px;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font: 400 1rem/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  -webkit-text-size-adjust: 100%;
+}
+button, textarea, a { font: inherit; }
+.muted { color: var(--muted); }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+
+.page { max-width: 1120px; margin: 0 auto; padding: 16px 16px 24px; min-height: 100dvh; display: flex; flex-direction: column; gap: 16px; }
+
+.top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.logo {
+  width: 48px; height: 48px; border-radius: 50%; flex: none;
+  display: grid; place-items: center;
+  background: var(--accent); color: var(--accent-ink); font-weight: 700; font-size: 1.3rem;
+}
+h1 { font-size: 1.25rem; line-height: 1.25; margin: 0; }
+.top p { margin: 2px 0 0; font-size: .9rem; }
+.price-toggle {
+  border: 1px solid var(--line); background: var(--card); color: var(--ink);
+  border-radius: 999px; padding: 8px 16px; cursor: pointer; flex: none;
+}
+.price-toggle:hover { border-color: var(--accent); }
+
+.layout { display: grid; grid-template-columns: 1fr; gap: 16px; flex: 1; min-height: 0; }
+
+.info {
+  display: none;
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px;
+}
+.info.open { display: block; }
+.lead { margin: 0 0 12px; }
+.group h2 { font-size: .85rem; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 20px 0 8px; }
+.services { list-style: none; margin: 0; padding: 0; }
+.services li { padding: 12px 0; border-top: 1px solid var(--line); display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; align-items: center; }
+.svc-head { display: flex; justify-content: space-between; gap: 12px; grid-column: 1; }
+.svc-name { font-weight: 600; }
+.svc-price { white-space: nowrap; }
+.svc-meta { grid-column: 1; color: var(--muted); font-size: .88rem; }
+.ask {
+  grid-column: 2; grid-row: 1 / span 2;
+  border: 1px solid var(--accent); color: var(--accent); background: transparent;
+  border-radius: 999px; padding: 6px 12px; cursor: pointer; font-size: .88rem;
+}
+.ask:hover, .ask:focus-visible { background: var(--accent-soft); }
+.note { color: var(--muted); font-size: .88rem; margin: 16px 0 0; }
+
+.chat {
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+  display: flex; flex-direction: column; min-height: 60dvh; overflow: hidden;
+}
+.chat-head { padding: 14px 18px; border-bottom: 1px solid var(--line); }
+.chat-title { font-weight: 700; }
+.chat-sub { color: var(--muted); font-size: .88rem; }
+
+.messages { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+.msg { max-width: 86%; padding: 10px 14px; border-radius: 16px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg.bot { background: #f1edeb; align-self: flex-start; border-bottom-left-radius: 6px; }
+.msg.me { background: var(--accent); color: var(--accent-ink); align-self: flex-end; border-bottom-right-radius: 6px; }
+.msg a { color: inherit; }
+.msg.typing { color: var(--muted); }
+.msg.typing::after { content: "…"; animation: blink 1s infinite; }
+@keyframes blink { 50% { opacity: .2; } }
+
+.booking { margin: 0 16px 10px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 14px; background: #fcfbfa; }
+.booking-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.booking-title { font-weight: 700; }
+.booking-time { color: var(--muted); }
+.booking-money { margin-top: 6px; font-size: .92rem; }
+.booking-hold { margin-top: 2px; font-size: .88rem; color: var(--wait); }
+.badge { border-radius: 999px; padding: 4px 10px; font-size: .82rem; white-space: nowrap; background: var(--wait-soft); color: var(--wait); }
+.badge.paid { background: var(--ok-soft); color: var(--ok); }
+.badge.off { background: #f0eeee; color: var(--off); }
+.pay {
+  display: block; margin-top: 12px; text-align: center; text-decoration: none;
+  background: var(--accent); color: var(--accent-ink); border-radius: 12px; padding: 12px; font-weight: 700;
+}
+.pay:hover, .pay:focus-visible { filter: brightness(1.08); }
+
+.chips { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 16px 10px; }
+.chips button {
+  flex: none; border: 1px solid #d6ccc9; background: var(--card); border-radius: 999px; padding: 7px 14px; cursor: pointer; color: var(--ink);
+}
+.chips button:hover, .chips button:focus-visible { border-color: var(--accent); color: var(--accent); }
+
+.composer { display: flex; gap: 8px; padding: 12px 16px 16px; border-top: 1px solid var(--line); align-items: flex-end; }
+.composer textarea {
+  flex: 1; resize: none; border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px;
+  min-height: 48px; max-height: 140px; line-height: 22px; overflow-y: hidden;
+  outline: none; background: #fff; color: var(--ink);
+}
+.composer textarea::placeholder { color: #776e72; }
+.composer textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.composer button {
+  width: 48px; height: 48px; flex: none; border: 0; border-radius: 50%;
+  background: var(--accent); color: var(--accent-ink); cursor: pointer; display: grid; place-items: center;
+}
+.composer button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.foot { font-size: .82rem; text-align: center; }
+
+@media (min-width: 900px) {
+  .page { padding: 28px 24px 32px; }
+  .price-toggle { display: none; }
+  .layout { grid-template-columns: 380px 1fr; }
+  .info { display: block; overflow-y: auto; max-height: calc(100dvh - 170px); }
+  .chat { min-height: 0; height: calc(100dvh - 170px); }
+}
