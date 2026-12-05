@@ -41,7 +41,9 @@ class Services:
 
     @cached_property
     def mcp(self) -> BusinessMcp:
-        return BusinessMcp(self.factory, self.gateway, utcnow)
+        return BusinessMcp(
+            self.factory, self.gateway, utcnow, secret_key=self.settings.secret_key.get_secret_value()
+        )
 
     def tenant_token(self, tenant: Tenant) -> str:
         # Свой магазин бизнеса (токен зашифрован в базе), иначе магазин из настроек.

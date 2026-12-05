@@ -30,6 +30,7 @@ class WaitlistStatus(enum.StrEnum):
     OFFERED = "offered"
     BOOKED = "booked"
     EXPIRED = "expired"
+    CANCELLED = "cancelled"
 
 
 class WaitlistEntry(Base):
@@ -64,6 +65,7 @@ def join_waitlist(
     time_from: time | None = None,
     time_to: time | None = None,
     conversation_id: int | None = None,
+    require_new: bool = False,
 ) -> WaitlistEntry:
     """Сохраняет заявку на местную дату. Повторный вызов возвращает ту же запись."""
     if service.tenant_id != tenant.id or client.tenant_id != tenant.id:
@@ -103,6 +105,10 @@ def join_waitlist(
                 created_at=to_db(now),
             )
             s.add(entry)
+        elif require_new:
+            raise BookingError(
+                "waitlist_exists", "Заявка уже есть. Используйте сохраненные waitlist_id и waitlist_key."
+            )
         s.commit()
         return entry
 
