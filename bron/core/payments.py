@@ -25,7 +25,7 @@ from sqlalchemy import JSON, ForeignKey, String, select
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
 from bron.core.booking import Booking, BookingStatus, _booking_lock, mark_paid
-from bron.core.journal import Conversation, OwnerTask, OwnerTaskKind
+from bron.core.journal import AgentStep, Conversation, OwnerTask, OwnerTaskKind
 from bron.core.models import Client, Tenant
 from bron.core.pricing import receipt_payment_mode
 from bron.core.timeutil import from_db, to_db
@@ -256,6 +256,17 @@ def _apply_status(s: Session, rec: PaymentRecord, yk: YkPayment, now: datetime) 
     if rec.status is not PaymentStatus.SUCCEEDED:
         s.commit()
         return rec.status.value
+    if not was_paid:
+        # Момент, ради которого все: ЮKassa ответила succeeded. В журнале владельца – отдельной строкой.
+        s.add(
+            AgentStep(
+                tenant_id=rec.tenant_id,
+                kind="yookassa",
+                name="payment_succeeded",
+                detail={"booking_id": b.id, "amount_kop": rec.amount_kop},
+                created_at=to_db(now),
+            )
+        )
     # Читаем актуальный статус после сетевого запроса проверки платежа.
     with s.no_autoflush:
         s.refresh(b)
