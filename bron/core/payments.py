@@ -1,4 +1,4 @@
-"""Предоплата брони через MCP ЮKassa (SPEC §5, §6: I2, I7, I8).
+"""Платежи по брони через MCP ЮKassa (SPEC §5, §6: I2, I7, I8).
 
 Правила:
 - у брони не больше одного действующего платежа; повторная просьба о ссылке получает ту же
@@ -12,11 +12,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import enum
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Protocol
+from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import JSON, ForeignKey, String, select
@@ -37,6 +39,15 @@ from bron.yookassa.receipt import PaymentMode, ReceiptItem, build_receipt
 LINK_TTL = timedelta(minutes=10)
 # Сколько ждем, пока платеж с неизвестным исходом появится в списке ЮKassa.
 UNKNOWN_TTL = timedelta(minutes=3)
+
+# Один процесс FastAPI: два запроса одной брони не создают платеж параллельно.
+_payment_locks: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, int], asyncio.Lock] = (
+    WeakValueDictionary()
+)
+
+
+def _payment_lock(booking_id: int) -> asyncio.Lock:
+    return _payment_locks.setdefault((asyncio.get_running_loop(), booking_id), asyncio.Lock())
 
 
 class PaymentPurpose(enum.StrEnum):
@@ -82,6 +93,43 @@ class PaymentReceiptSnapshot(Base):
     receipt: Mapped[dict] = mapped_column(JSON)
 
 
+class SavedCardGrant(Base):
+    """Сохранение привязано к диалогу, в котором оплатили первую бронь.
+
+    Номер телефона из нового диалога сам по себе не подтверждает личность.
+    """
+
+    __tablename__ = "saved_card_grants"
+
+    payment_id: Mapped[int] = mapped_column(ForeignKey("payments.id", ondelete="CASCADE"), primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(
+        ForeignKey("conversations.id", ondelete="CASCADE"), index=True
+    )
+    saved: Mapped[bool] = mapped_column(default=False)
+
+
+def can_use_saved_card(s: Session, b: Booking, conversation_id: int) -> bool:
+    consent_at = b.client.saved_card_consent_at
+    if not b.client.payment_method_id or consent_at is None:
+        return False
+    return (
+        s.scalar(
+            select(SavedCardGrant.payment_id)
+            .join(PaymentRecord, PaymentRecord.id == SavedCardGrant.payment_id)
+            .join(Booking, Booking.id == PaymentRecord.booking_id)
+            .where(
+                SavedCardGrant.conversation_id == conversation_id,
+                SavedCardGrant.saved.is_(True),
+                PaymentRecord.created_at == consent_at,
+                Booking.client_id == b.client_id,
+                Booking.tenant_id == b.tenant_id,
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
 class Gateway(Protocol):
     async def create_payment(
         self,
@@ -108,7 +156,7 @@ class PaymentError(Exception):
 
 @dataclass
 class LinkResult:
-    status: str  # link | paid | unknown
+    status: str  # link | paid | pending | canceled | unknown
     url: str | None = None
     amount_kop: int = 0
     reused: bool = False
@@ -140,11 +188,18 @@ def prepay_receipt(t: Tenant, b: Booking) -> tuple[dict, PaymentMode]:
     return build_receipt(_contact(b.client), [item], t.tax_system_code, mode, amount_kop=b.prepay_kop), mode
 
 
-def active_payment(s: Session, booking_id: int) -> PaymentRecord | None:
+def active_payment(
+    s: Session, booking_id: int, purpose: PaymentPurpose = PaymentPurpose.PREPAY
+) -> PaymentRecord | None:
+    # Повторное списание заменяет оплату на форме, а не существует рядом с ней.
+    purposes = (
+        (purpose,) if purpose is PaymentPurpose.BALANCE else (PaymentPurpose.PREPAY, PaymentPurpose.REPEAT)
+    )
     return s.scalars(
         select(PaymentRecord)
         .where(
             PaymentRecord.booking_id == booking_id,
+            PaymentRecord.purpose.in_(purposes),
             PaymentRecord.superseded.is_(False),
             PaymentRecord.status.in_((PaymentStatus.PENDING, PaymentStatus.WAITING_FOR_CAPTURE)),
         )
@@ -152,41 +207,38 @@ def active_payment(s: Session, booking_id: int) -> PaymentRecord | None:
     ).first()
 
 
-def _record(
-    s: Session, b: Booking, yk: YkPayment, mode: str, now: datetime, save_card: bool
-) -> PaymentRecord:
-    rec = PaymentRecord(
-        tenant_id=b.tenant_id,
-        booking_id=b.id,
-        yk_payment_id=yk.id,
-        amount_kop=yk.amount_kop,
-        payment_mode=mode,
-        status=PaymentStatus(yk.status)
-        if yk.status in PaymentStatus._value2member_map_
-        else PaymentStatus.PENDING,
-        confirmation_url=yk.confirmation_url,
-        save_card=save_card,
-        created_at=to_db(now),
-        checked_at=to_db(now),
+def balance_due(s: Session, b: Booking) -> int:
+    """Неоплаченный остаток по зафиксированной цене брони."""
+    paid = s.scalar(
+        select(PaymentRecord.id)
+        .where(
+            PaymentRecord.booking_id == b.id,
+            PaymentRecord.purpose == PaymentPurpose.BALANCE,
+            PaymentRecord.superseded.is_(False),
+            PaymentRecord.status == PaymentStatus.SUCCEEDED,
+        )
+        .limit(1)
     )
-    s.add(rec)
-    s.flush()
-    return rec
+    return 0 if paid else max(0, b.price_kop - b.prepay_kop)
 
 
 def rub_text(kop: int) -> str:
-    return f"{kop // 100:,}".replace(",", "\u00a0") + "\u00a0₽"
+    rubles, kopecks = divmod(kop, 100)
+    whole = f"{rubles:,}".replace(",", "\u00a0")
+    fraction = f".{kopecks:02d}" if kopecks else ""
+    return f"{whole}{fraction}\u00a0₽"
 
 
-def notify_client(s: Session, b: Booking, text: str, now: datetime) -> None:
+def notify_client(s: Session, b: Booking, text: str, now: datetime, *, event: str = "payment") -> bool:
     """Сообщение клиенту в его диалог: веб-чат покажет его, Telegram отправит (задача #12)."""
     conv = s.scalars(
         select(Conversation).where(Conversation.booking_id == b.id).order_by(Conversation.id.desc())
     ).first()
     if conv is None:
-        return
-    conv.messages = [*(conv.messages or []), {"role": "assistant", "content": text, "event": "payment"}]
+        return False
+    conv.messages = [*(conv.messages or []), {"role": "assistant", "content": text, "event": event}]
     conv.updated_at = to_db(now)
+    return True
 
 
 async def apply_status(s: Session, rec: PaymentRecord, yk: YkPayment, now: datetime) -> str:
@@ -223,8 +275,14 @@ def _apply_status(s: Session, rec: PaymentRecord, yk: YkPayment, now: datetime) 
     if b.status is BookingStatus.REFUNDED and was_paid:
         s.commit()
         return "paid"
-    if yk.payment_method_id and rec.save_card:
-        b.client.payment_method_id = yk.payment_method_id
+    if yk.payment_method_id and rec.save_card and yk.payment_method_saved is not False:
+        consent_at = b.client.saved_card_consent_at
+        if consent_at is None or consent_at <= rec.created_at:
+            b.client.payment_method_id = yk.payment_method_id
+            b.client.saved_card_consent_at = rec.created_at
+            grant = s.get(SavedCardGrant, rec.id)
+            if grant is not None:
+                grant.saved = True
     if rec.superseded:
         s.add(
             OwnerTask(
@@ -238,6 +296,26 @@ def _apply_status(s: Session, rec: PaymentRecord, yk: YkPayment, now: datetime) 
         )
         s.commit()
         return "superseded_paid"
+    if rec.purpose is PaymentPurpose.BALANCE:
+        if was_paid:
+            s.commit()
+            return "balance_paid"
+        if b.status not in (BookingStatus.PAID, BookingStatus.DONE):
+            s.add(
+                OwnerTask(
+                    tenant_id=rec.tenant_id,
+                    kind=OwnerTaskKind.LATE_PAYMENT,
+                    booking_id=b.id,
+                    payment_id=rec.id,
+                    text=f"Остаток по брони №{b.id} получен после запроса отмены или снятия брони. Проверьте возврат.",
+                    created_at=to_db(now),
+                )
+            )
+        notify_client(
+            s, b, f"Остаток {rub_text(rec.amount_kop)} получен. Чек ЮKassa придет на ваш контакт.", now
+        )
+        s.commit()
+        return "balance_paid"
     if b.status in (BookingStatus.PAID, BookingStatus.CANCEL_REQUESTED, BookingStatus.DONE):
         s.commit()
         return "paid"
@@ -268,6 +346,13 @@ def _apply_status(s: Session, rec: PaymentRecord, yk: YkPayment, now: datetime) 
 
 
 async def check_payment(s: Session, gw: Gateway, rec: PaymentRecord, now: datetime) -> str:
+    async with _payment_lock(rec.booking_id):
+        s.flush()
+        s.refresh(rec)
+        return await _check_payment(s, gw, rec, now)
+
+
+async def _check_payment(s: Session, gw: Gateway, rec: PaymentRecord, now: datetime) -> str:
     if rec.yk_payment_id is None:
         return await resolve_unknown(s, gw, rec, now)
     yk = await gw.get_payment(rec.yk_payment_id)
@@ -277,8 +362,11 @@ async def check_payment(s: Session, gw: Gateway, rec: PaymentRecord, now: dateti
 async def resolve_unknown(s: Session, gw: Gateway, rec: PaymentRecord, now: datetime) -> str:
     """Платеж с неизвестным исходом: ищем его по описанию брони, иначе через UNKNOWN_TTL считаем несозданным."""
     # Время в описании могло измениться при переносе. Номер брони и сумма неизменны.
-    prefix = f"Бронь №{rec.booking_id}: "
-    since = (from_db(rec.created_at) - timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+    suffix = "" if rec.purpose is PaymentPurpose.PREPAY else f"/{rec.purpose.value}"
+    prefix = f"Бронь №{rec.booking_id}{suffix}: "
+    # MCP ЮKassa отвечает ошибкой JSON-RPC на микросекунды в дате, только миллисекунды.
+    since = (from_db(rec.created_at) - timedelta(minutes=1)).isoformat(timespec="milliseconds")
+    since = since.replace("+00:00", "Z")
     page = await gw.list_payments(created_at_gte=since, limit=50)
     known = set(
         s.scalars(select(PaymentRecord.yk_payment_id).where(PaymentRecord.yk_payment_id.is_not(None)))
@@ -290,7 +378,7 @@ async def resolve_unknown(s: Session, gw: Gateway, rec: PaymentRecord, now: date
             and yk.id not in known
         ):
             rec.yk_payment_id = yk.id
-            rec.confirmation_url = yk.confirmation_url
+            rec.confirmation_url = None if rec.purpose is PaymentPurpose.REPEAT else yk.confirmation_url
             rec.amount_kop = yk.amount_kop
             return await apply_status(s, rec, yk, now)
     if now >= from_db(rec.created_at) + UNKNOWN_TTL:
@@ -303,61 +391,188 @@ async def resolve_unknown(s: Session, gw: Gateway, rec: PaymentRecord, now: date
 
 
 async def get_or_create_link(
-    s: Session, gw: Gateway, booking: Booking, now: datetime, *, save_card: bool = False
+    s: Session,
+    gw: Gateway,
+    booking: Booking,
+    now: datetime,
+    *,
+    save_card: bool = False,
+    conversation_id: int | None = None,
 ) -> LinkResult:
     """Ссылка на предоплату по правилу I2."""
-    t = s.get(Tenant, booking.tenant_id)
+    return await _pay(
+        s, gw, booking, now, PaymentPurpose.PREPAY, save_card=save_card, conversation_id=conversation_id
+    )
+
+
+async def pay_with_saved_card(
+    s: Session,
+    gw: Gateway,
+    booking: Booking,
+    now: datetime,
+    confirmed: bool,
+    *,
+    conversation_id: int | None = None,
+) -> LinkResult:
+    """Списывает предоплату без формы только с двумя согласиями клиента (I8)."""
+    if confirmed is not True:
+        raise PaymentError("confirmation_required", "Сначала подтвердите сумму у клиента")
+    return await _pay(s, gw, booking, now, PaymentPurpose.REPEAT, conversation_id=conversation_id)
+
+
+async def get_or_create_balance_link(s: Session, gw: Gateway, booking: Booking, now: datetime) -> LinkResult:
+    """Ссылка на остаток по оплаченной брони с чеком полного расчета (S10)."""
+    return await _pay(s, gw, booking, now, PaymentPurpose.BALANCE)
+
+
+async def _pay(
+    s: Session,
+    gw: Gateway,
+    booking: Booking,
+    now: datetime,
+    purpose: PaymentPurpose,
+    *,
+    save_card: bool = False,
+    conversation_id: int | None = None,
+) -> LinkResult:
+    # Обновляем бронь после ожидания параллельного запроса. Списание нельзя переносить на другое окно.
+    original_start = booking.start_at
+    async with _payment_lock(booking.id):
+        s.flush()
+        s.refresh(booking)
+        if purpose is PaymentPurpose.REPEAT and booking.start_at != original_start:
+            raise PaymentError("confirmation_required", "Сначала подтвердите сумму у клиента")
+        return await _pay_locked(s, gw, booking, now, purpose, save_card, conversation_id)
+
+
+async def _pay_locked(
+    s: Session,
+    gw: Gateway,
+    b: Booking,
+    now: datetime,
+    purpose: PaymentPurpose,
+    save_card: bool,
+    conversation_id: int | None,
+) -> LinkResult:
+    t = s.get(Tenant, b.tenant_id)
     if t is None:
         raise PaymentError("no_tenant", "Бизнес не найден")
-    if booking.status is BookingStatus.PAID:
-        return LinkResult("paid", amount_kop=booking.prepay_kop, message="Предоплата уже получена")
-    if booking.status is not BookingStatus.HOLD:
+    amount = b.prepay_kop
+    method_id = None
+    if purpose is PaymentPurpose.REPEAT:
+        method_id = b.client.payment_method_id
+        if (
+            not method_id
+            or b.client.saved_card_consent_at is None
+            or (conversation_id is not None and not can_use_saved_card(s, b, conversation_id))
+        ):
+            raise PaymentError("no_saved_card", "В этом диалоге нет сохраненной карты с согласием клиента")
+    paid_message = "Предоплата уже получена"
+    if purpose is PaymentPurpose.BALANCE:
+        if b.status is not BookingStatus.PAID:
+            raise PaymentError("not_paid", "Остаток можно оплатить только по оплаченной брони")
+        amount = b.price_kop - b.prepay_kop
+        if amount <= 0:
+            return LinkResult("no_balance", message="Остатка к оплате нет")
+        paid_message = "Остаток уже получен"
+        if not balance_due(s, b):
+            return LinkResult("paid", amount_kop=amount, message=paid_message)
+    elif b.status is BookingStatus.PAID:
+        return LinkResult("paid", amount_kop=amount, message=paid_message)
+    elif b.status is not BookingStatus.HOLD or (
+        purpose is PaymentPurpose.REPEAT and (not b.hold_expires_at or b.hold_expires_at <= to_db(now))
+    ):
         raise PaymentError("not_on_hold", "Бронь снята или отменена, нужна новая бронь")
-    rec = active_payment(s, booking.id)
-    if rec is not None:
-        result = await check_payment(s, gw, rec, now)
-        if result == "paid":
-            return LinkResult("paid", amount_kop=rec.amount_kop, message="Предоплата уже получена")
+    old = active_payment(s, b.id, purpose)
+    if old is not None:
+        result = await _check_payment(s, gw, old, now)
+        if result in ("paid", "balance_paid"):
+            return LinkResult("paid", amount_kop=amount, message=paid_message)
         if result == "unknown":
-            return LinkResult("unknown", amount_kop=booking.prepay_kop, message=UNKNOWN_MESSAGE)
-        if rec.status is PaymentStatus.PENDING and now < from_db(rec.created_at) + LINK_TTL:
-            return LinkResult("link", url=rec.confirmation_url, amount_kop=rec.amount_kop, reused=True)
-        if rec.status is PaymentStatus.PENDING:
-            rec.superseded = True
-            s.flush()
-    receipt, mode = prepay_receipt(t, booking)
+            return _unknown(amount)
+        if old.status is PaymentStatus.WAITING_FOR_CAPTURE or (
+            old.status is PaymentStatus.PENDING
+            and (old.purpose is PaymentPurpose.REPEAT or not old.confirmation_url)
+        ):
+            return LinkResult(
+                "pending", amount_kop=amount, message="Платеж обрабатывается, повторно не платите"
+            )
+        upgrade = save_card and not old.save_card  # клиент согласился сохранить карту после первой ссылки
+        if old.status is PaymentStatus.PENDING and now < from_db(old.created_at) + LINK_TTL and not upgrade:
+            return LinkResult("link", url=old.confirmation_url, amount_kop=amount, reused=True)
+        if old.status is PaymentStatus.SUCCEEDED:
+            return LinkResult(result, amount_kop=amount)
+    if purpose is PaymentPurpose.REPEAT:
+        # За время запроса статуса бронирование могло измениться.
+        start = b.start_at
+        s.refresh(b)
+        if b.start_at != start or b.status is not BookingStatus.HOLD:
+            raise PaymentError("confirmation_required", "Сначала подтвердите сумму у клиента")
+    if purpose is PaymentPurpose.BALANCE:
+        s.refresh(b)
+        if b.status is not BookingStatus.PAID:
+            raise PaymentError("not_paid", "Остаток можно оплатить только по оплаченной брони")
+        mode: PaymentMode = "full_payment"  # SPEC §5: в том числе при оплате до визита.
+        item = ReceiptItem(
+            description=b.service.name[:128], amount_kop=amount, vat_code=b.service.vat_code or t.vat_code
+        )
+        receipt = build_receipt(_contact(b.client), [item], t.tax_system_code, mode, amount_kop=amount)
+    else:
+        receipt, mode = prepay_receipt(t, b)
+    args = (
+        {"payment_method_id": method_id}
+        if method_id
+        else {"save_payment_method": "optional" if save_card else None}
+    )
     try:
-        yk = await gw.create_payment(
-            booking.prepay_kop,
-            booking_description(booking, t.timezone),
-            receipt,
-            save_payment_method="optional" if save_card else None,
-        )
+        yk = await gw.create_payment(amount, _payment_description(b, t.timezone, purpose), receipt, **args)
     except Transport:
-        rec = PaymentRecord(
-            tenant_id=booking.tenant_id,
-            booking_id=booking.id,
-            yk_payment_id=None,
-            amount_kop=booking.prepay_kop,
-            payment_mode=mode,
-            save_card=save_card,
-            created_at=to_db(now),
-        )
-        s.add(rec)
-        s.flush()
-        s.add(PaymentReceiptSnapshot(payment_id=rec.id, receipt=receipt))
-        s.commit()
-        return LinkResult("unknown", amount_kop=booking.prepay_kop, message=UNKNOWN_MESSAGE)
+        yk = None
     except YooKassaError as e:
-        s.rollback()
         raise PaymentError(e.code, "ЮKassa отклонила платеж: " + e.description) from e
-    rec = _record(s, booking, yk, mode, now, save_card)
+    if old is not None and old.status is PaymentStatus.PENDING and (yk is None or yk.status != "canceled"):
+        old.superseded = True
+    rec = PaymentRecord(
+        tenant_id=b.tenant_id,
+        booking_id=b.id,
+        yk_payment_id=yk.id if yk else None,
+        purpose=purpose,
+        amount_kop=amount,
+        payment_mode=mode,
+        confirmation_url=yk.confirmation_url if yk and not method_id else None,
+        save_card=save_card,
+        created_at=to_db(now),
+    )
+    s.add(rec)
+    s.flush()
     s.add(PaymentReceiptSnapshot(payment_id=rec.id, receipt=receipt))
-    s.commit()
-    return LinkResult("link", url=yk.confirmation_url, amount_kop=yk.amount_kop)
+    if save_card and conversation_id is not None:
+        s.add(SavedCardGrant(payment_id=rec.id, conversation_id=conversation_id))
+    if yk is None:
+        s.commit()
+        result = _unknown(amount)
+    else:
+        status = await apply_status(s, rec, yk, now)
+        result = (
+            LinkResult("link", url=rec.confirmation_url, amount_kop=amount)
+            if rec.status is PaymentStatus.PENDING and rec.confirmation_url
+            else LinkResult("paid" if status == "balance_paid" else status, amount_kop=amount)
+        )
+    return result
 
 
-UNKNOWN_MESSAGE = "ЮKassa не ответила вовремя. Проверяем, создан ли платеж, ссылка будет через минуту."
+def _payment_description(b: Booking, tz: str, purpose: PaymentPurpose) -> str:
+    if purpose is PaymentPurpose.PREPAY:
+        return booking_description(b, tz)
+    description = booking_description(b, tz).partition(": ")[2]
+    return f"Бронь №{b.id}/{purpose.value}: {description}"[:128]
+
+
+def _unknown(amount: int) -> LinkResult:
+    return LinkResult("unknown", amount_kop=amount, message=UNKNOWN_MESSAGE)
+
+
+UNKNOWN_MESSAGE = "ЮKassa не ответила вовремя. Проверяем, создан ли платеж. Пока не платите повторно."
 
 
 async def poll_payments(

@@ -130,3 +130,6 @@ h1 { font-size: 1.25rem; line-height: 1.25; margin: 0; }
   .info { display: block; overflow-y: auto; max-height: calc(100dvh - 170px); }
   .chat { min-height: 0; height: calc(100dvh - 170px); }
 }
+
+/* Атрибут hidden сильнее display у классов: скрытая кнопка оплаты не должна показываться. */
+[hidden] { display: none !important; }

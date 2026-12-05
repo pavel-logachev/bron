@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
@@ -68,10 +69,16 @@ class FakeGateway:
         return self.payments[id]
 
     async def list_payments(self, *, created_at_gte=None, limit=None):
+        # Как настоящий MCP ЮKassa: дата с миллисекундами, иначе ошибка JSON-RPC.
+        assert created_at_gte is None or re.fullmatch(
+            r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", created_at_gte
+        )
         return Page(items=tuple(self.payments.values()))
 
-    def pay(self, id: str, method_id: str | None = None) -> None:
-        self.payments[id] = replace(self.payments[id], status="succeeded", payment_method_id=method_id)
+    def pay(self, id: str, method_id: str | None = None, saved: bool | None = None) -> None:
+        self.payments[id] = replace(
+            self.payments[id], status="succeeded", payment_method_id=method_id, payment_method_saved=saved
+        )
 
 
 @pytest.fixture
@@ -122,6 +129,17 @@ async def test_same_link_while_alive_no_second_payment(s, studio) -> None:
     again = await get_or_create_link(s, gw, b, NOW + timedelta(minutes=5))
     assert again.url == first.url and again.reused
     assert len(gw.created) == 1
+
+
+async def test_consent_to_save_card_replaces_alive_link(s, studio) -> None:
+    gw = FakeGateway()
+    b = book(s, studio)
+    first = await get_or_create_link(s, gw, b, NOW)
+    saved = await get_or_create_link(s, gw, b, NOW + timedelta(minutes=1), save_card=True)
+    assert saved.url != first.url and not saved.reused
+    assert gw.created[-1]["save_payment_method"] == "optional"
+    again = await get_or_create_link(s, gw, b, NOW + timedelta(minutes=2), save_card=True)
+    assert again.url == saved.url and len(gw.created) == 2
 
 
 async def test_expired_link_superseded_and_old_payment_goes_to_owner(s, studio) -> None:
@@ -188,15 +206,17 @@ async def test_late_payment_when_slot_taken_goes_to_owner(s, studio) -> None:
     assert s.scalars(select(OwnerTask)).one().kind is OwnerTaskKind.LATE_PAYMENT
 
 
-async def test_save_card_stores_method_on_client(s, studio) -> None:
+@pytest.mark.parametrize("saved", [None, True, False])
+async def test_save_card_stores_consent_unless_gateway_declined(s, studio, saved) -> None:
     gw = FakeGateway()
     b = book(s, studio)
     await get_or_create_link(s, gw, b, NOW, save_card=True)
     assert gw.created[0]["save_payment_method"] == "optional"
-    gw.pay("pay-0001", method_id="pm-777")
+    gw.pay("pay-0001", method_id="pm-777", saved=saved)
     rec = s.scalars(select(PaymentRecord)).one()
-    await check_payment(s, gw, rec, NOW)
-    assert b.client.payment_method_id == "pm-777"
+    await check_payment(s, gw, rec, NOW + timedelta(minutes=1))
+    assert b.client.payment_method_id == (None if saved is False else "pm-777")
+    assert b.client.saved_card_consent_at == (None if saved is False else rec.created_at)
 
 
 async def test_rejected_payment_is_reported(s, studio) -> None:

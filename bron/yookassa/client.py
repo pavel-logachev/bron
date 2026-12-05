@@ -42,6 +42,7 @@ _PRIVATE_KEYS = {
     "email",
     "phone",
     "password",
+    "payment_method_id",
     "mcp-session-id",
     "api_key",
 }
