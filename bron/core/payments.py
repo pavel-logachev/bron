@@ -495,7 +495,8 @@ async def _pay_locked(
             return LinkResult(
                 "pending", amount_kop=amount, message="Платеж обрабатывается, повторно не платите"
             )
-        if old.status is PaymentStatus.PENDING and now < from_db(old.created_at) + LINK_TTL:
+        upgrade = save_card and not old.save_card  # клиент согласился сохранить карту после первой ссылки
+        if old.status is PaymentStatus.PENDING and now < from_db(old.created_at) + LINK_TTL and not upgrade:
             return LinkResult("link", url=old.confirmation_url, amount_kop=amount, reused=True)
         if old.status is PaymentStatus.SUCCEEDED:
             return LinkResult(result, amount_kop=amount)
