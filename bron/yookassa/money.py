@@ -14,7 +14,7 @@ def format_kopecks(amount_kop: int) -> str:
     return f"{rubles}.{kopecks:02d}"
 
 
-def parse_kopecks(value: str) -> int:
+def parse_kopecks(value: object) -> int:
     """Преобразует строку в копейки без округления."""
     if not isinstance(value, str) or _AMOUNT.fullmatch(value) is None:
         raise ValueError("Сумма должна быть строкой с двумя десятичными знаками")
