@@ -8,8 +8,10 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from bron.config import Settings
 from bron.core.models import Tenant
+from bron.core.timeutil import utcnow
 from bron.db import init_db, make_engine, make_session_factory
 from bron.llm.gateway import LLM
+from bron.mcp.server import BusinessMcp
 from bron.yookassa.client import YooKassaMCP
 
 
@@ -35,6 +37,10 @@ class Services:
             model=s.llm_model,
             fallback_model=s.llm_fallback_model,
         )
+
+    @cached_property
+    def mcp(self) -> BusinessMcp:
+        return BusinessMcp(self.factory, self.gateway, utcnow)
 
     def tenant_token(self, tenant: Tenant) -> str:
         # Токен бизнеса из базы (шифрование – задача #19), иначе токен первого бизнеса из настроек.
