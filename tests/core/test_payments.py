@@ -209,3 +209,30 @@ async def test_rejected_payment_is_reported(s, studio) -> None:
 
 def test_status_enum_matches_yookassa() -> None:
     assert {x.value for x in PaymentStatus} == {"pending", "waiting_for_capture", "succeeded", "canceled"}
+
+
+async def test_paid_message_goes_to_client_dialog(s, studio) -> None:
+    from bron.core.booking import Channel as Ch
+    from bron.core.journal import Conversation
+
+    gw = FakeGateway()
+    b = book(s, studio)
+    s.add(
+        Conversation(
+            tenant_id=studio.id,
+            channel=Ch.CHAT.value,
+            external_id="web-1",
+            booking_id=b.id,
+            messages=[],
+            created_at=NOW.replace(tzinfo=None),
+            updated_at=NOW.replace(tzinfo=None),
+        )
+    )
+    s.commit()
+    await get_or_create_link(s, gw, b, NOW)
+    gw.pay("pay-0001")
+    await poll_payments(s, lambda _tid: gw, NOW + timedelta(minutes=1))
+    conv = s.scalars(select(Conversation)).one()
+    assert conv.messages[-1]["content"].startswith(
+        "Оплата 1\u00a0050\u00a0₽ получена, вы записаны: 2D, 06.12 в 14:00"
+    )
