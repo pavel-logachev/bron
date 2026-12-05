@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from bron.core.booking import expire_holds
 from bron.core.payments import poll_payments
 from bron.core.timeutil import utcnow
+from bron.core.waitlist import expire_and_offer
 from bron.services import Services
 
 log = logging.getLogger("bron.workers")
@@ -16,8 +16,7 @@ log = logging.getLogger("bron.workers")
 async def tick(services: Services) -> dict[str, int]:
     now = utcnow()
     with services.factory() as s:
-        expired = expire_holds(s, now)
-        s.commit()
+        expired = expire_and_offer(s, now)
         counts = await poll_payments(s, services.gateway, now)
     if expired:
         counts["expired"] = len(expired)

@@ -22,7 +22,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import ForeignKey, String, select
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
-from bron.core.booking import Booking, BookingStatus, mark_paid
+from bron.core.booking import Booking, BookingStatus, _booking_lock, mark_paid
 from bron.core.journal import Conversation, OwnerTask, OwnerTaskKind
 from bron.core.models import Client, Tenant
 from bron.core.pricing import receipt_payment_mode
@@ -182,6 +182,11 @@ def notify_client(s: Session, b: Booking, text: str, now: datetime) -> None:
 
 async def apply_status(s: Session, rec: PaymentRecord, yk: YkPayment, now: datetime) -> str:
     """Применяет статус ЮKassa к платежу и брони. Возвращает итог для агента."""
+    with _booking_lock:
+        return _apply_status(s, rec, yk, now)
+
+
+def _apply_status(s: Session, rec: PaymentRecord, yk: YkPayment, now: datetime) -> str:
     rec.status = PaymentStatus(yk.status) if yk.status in PaymentStatus._value2member_map_ else rec.status
     rec.checked_at = to_db(now)
     b = rec.booking
@@ -242,16 +247,19 @@ async def check_payment(s: Session, gw: Gateway, rec: PaymentRecord, now: dateti
 
 async def resolve_unknown(s: Session, gw: Gateway, rec: PaymentRecord, now: datetime) -> str:
     """Платеж с неизвестным исходом: ищем его по описанию брони, иначе через UNKNOWN_TTL считаем несозданным."""
-    b = rec.booking
-    t = s.get(Tenant, b.tenant_id)
-    desc = booking_description(b, t.timezone if t else "Europe/Moscow")
+    # Время в описании могло измениться при переносе. Номер брони и сумма неизменны.
+    prefix = f"Бронь №{rec.booking_id}: "
     since = (from_db(rec.created_at) - timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
     page = await gw.list_payments(created_at_gte=since, limit=50)
     known = set(
         s.scalars(select(PaymentRecord.yk_payment_id).where(PaymentRecord.yk_payment_id.is_not(None)))
     )
     for yk in page:
-        if yk.description == desc and yk.id not in known:
+        if (
+            (yk.description or "").startswith(prefix)
+            and yk.amount_kop == rec.amount_kop
+            and yk.id not in known
+        ):
             rec.yk_payment_id = yk.id
             rec.confirmation_url = yk.confirmation_url
             rec.amount_kop = yk.amount_kop
