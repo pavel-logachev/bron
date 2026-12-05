@@ -82,3 +82,16 @@
 .connect dd { margin: 0; overflow-wrap: anywhere; }
 .connect code { background: #f6f3f1; padding: 3px 7px; border-radius: 8px; font-size: .86rem; }
 .toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: var(--ink); color: #fff; padding: 10px 16px; border-radius: 12px; font-size: .92rem; max-width: 90vw; }
+
+.assistant { padding: 0; overflow: hidden; }
+.assistant-head { padding: 16px 16px 4px; }
+.assistant-head h2 { margin-bottom: 4px; }
+.assistant-head p { margin: 0; }
+.ai-log { min-height: 72px; max-height: 360px; }
+.ai-log:empty { display: none; }
+.proposal { margin: 0 16px 10px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 14px; background: #fcfbfa; display: grid; gap: 10px; }
+.proposal-summary { font-weight: 600; }
+.proposal-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.proposal-result { font-size: .9rem; color: var(--muted); }
+.proposal.done .proposal-result { color: var(--ok); }
+.proposal.failed .proposal-result { color: #a12828; }

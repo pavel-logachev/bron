@@ -183,6 +183,61 @@
     } finally { btn.disabled = false; }
   }
 
+  // Помощник владельца: вопрос словами, ответ и предложения действий с кнопками.
+  const aiLog = $("ai-log"), aiText = $("ai-text"), aiSend = $("ai-send");
+  const say = (text, who) => { const m = el("div", `msg ${who}`, nb(String(text).trim().replace(/\n{3,}/g, "\n\n"))); aiLog.append(m); aiLog.scrollTop = aiLog.scrollHeight; return m; };
+  const KIND = {refund: "Возврат", cancel_booking: "Отмена записи", time_off: "Закрыть время"};
+  function renderProposal(p) {
+    const box = $("ai-proposals");
+    let card = box.querySelector(`[data-id="${p.id}"]`);
+    if (!card) { card = el("div", "proposal"); card.dataset.id = p.id; box.append(card); }
+    card.innerHTML = "";
+    card.className = `proposal ${p.status === "confirmed" ? "done" : p.status === "failed" ? "failed" : ""}`;
+    card.append(el("div", "muted small", KIND[p.kind] || p.kind), el("div", "proposal-summary", nb(p.summary)));
+    if (p.status === "proposed") {
+      const row = el("div", "proposal-actions");
+      const yes = el("button", "btn small", "Подтвердить");
+      const no = el("button", "btn small ghost", "Отклонить");
+      yes.type = no.type = "button";
+      const decide = async (ok) => {
+        yes.disabled = no.disabled = true;
+        try {
+          const r = await api(`/proposals/${p.id}/${ok ? "confirm" : "reject"}`, {method: "POST"});
+          renderProposal(r);
+          load();
+        } catch (e) { toast(e.message); yes.disabled = no.disabled = false; }
+      };
+      yes.addEventListener("click", () => decide(true));
+      no.addEventListener("click", () => decide(false));
+      row.append(yes, no);
+      card.append(row);
+    } else {
+      const text = p.status === "rejected" ? "Отклонено" : p.result || "Выполняется, проверьте позже";
+      card.append(el("div", "proposal-result", nb(text)));
+    }
+  }
+  async function ask(text) {
+    if (!text.trim() || aiSend.disabled) return;
+    say(text, "me");
+    aiText.value = ""; aiText.style.height = "";
+    aiSend.disabled = true;
+    const wait = say("Смотрю", "bot typing");
+    try {
+      const r = await api("/agent", {method: "POST", body: JSON.stringify({text})});
+      wait.remove();
+      say(r.reply, "bot");
+      r.proposals.forEach(renderProposal);
+    } catch (e) { wait.remove(); say(e.message, "bot"); }
+    finally { aiSend.disabled = false; aiText.focus(); }
+  }
+  $("ai-form").addEventListener("submit", (e) => { e.preventDefault(); ask(aiText.value); });
+  aiText.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ask(aiText.value); } });
+  aiText.addEventListener("input", () => { aiText.style.height = "auto"; aiText.style.height = `${Math.min(aiText.scrollHeight + 2, 140)}px`; });
+  $("ai-chips").addEventListener("click", (e) => { if (e.target.tagName === "BUTTON") ask(e.target.textContent); });
+  api("/agent").then((h) => {
+    for (const m of h.messages.slice(-10)) say(m.content, m.role === "user" ? "me" : "bot");
+    h.proposals.forEach(renderProposal);
+  }).catch(() => {});
   $("rec-run").addEventListener("click", reconcile);
   const timer = setInterval(load, 10000);
   load();
