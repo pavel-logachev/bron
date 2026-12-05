@@ -181,6 +181,10 @@ def test_save_card_checkbox_reissues_link_with_card_saving(client, monkeypatch) 
     # Повторная отметка не создает третий платеж.
     assert c.post("/api/t/yulia/save-card", json={"session": session}).status_code == 200
     assert len(gw.created) == 2
+    # Клиентка передумала: галочка снимается, ссылка снова без сохранения карты.
+    r = c.post("/api/t/yulia/save-card", json={"session": session, "on": False})
+    assert r.status_code == 200 and r.json()["booking"]["save_card"] == "available"
+    assert len(gw.created) == 3 and gw.created[2]["save_payment_method"] is None
     assert c.post("/api/t/yulia/save-card", json={"session": "x" * 16}).status_code == 409
 
 

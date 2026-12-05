@@ -396,7 +396,7 @@ async def get_or_create_link(
     booking: Booking,
     now: datetime,
     *,
-    save_card: bool = False,
+    save_card: bool | None = None,
     conversation_id: int | None = None,
 ) -> LinkResult:
     """Ссылка на предоплату по правилу I2."""
@@ -432,7 +432,7 @@ async def _pay(
     now: datetime,
     purpose: PaymentPurpose,
     *,
-    save_card: bool = False,
+    save_card: bool | None = None,
     conversation_id: int | None = None,
 ) -> LinkResult:
     # Обновляем бронь после ожидания параллельного запроса. Списание нельзя переносить на другое окно.
@@ -451,9 +451,10 @@ async def _pay_locked(
     b: Booking,
     now: datetime,
     purpose: PaymentPurpose,
-    save_card: bool,
+    save_card: bool | None,
     conversation_id: int | None,
 ) -> LinkResult:
+    # save_card: True – клиент отметил «Запомнить карту», False – снял галочку, None – оставить как было.
     t = s.get(Tenant, b.tenant_id)
     if t is None:
         raise PaymentError("no_tenant", "Бизнес не найден")
@@ -497,11 +498,14 @@ async def _pay_locked(
             return LinkResult(
                 "pending", amount_kop=amount, message="Платеж обрабатывается, повторно не платите"
             )
-        upgrade = save_card and not old.save_card  # клиент согласился сохранить карту после первой ссылки
-        if old.status is PaymentStatus.PENDING and now < from_db(old.created_at) + LINK_TTL and not upgrade:
+        # Клиент поставил или снял галочку после первой ссылки: нужна новая ссылка с другим режимом карты.
+        changed = save_card is not None and save_card != old.save_card
+        if old.status is PaymentStatus.PENDING and now < from_db(old.created_at) + LINK_TTL and not changed:
             return LinkResult("link", url=old.confirmation_url, amount_kop=amount, reused=True)
         if old.status is PaymentStatus.SUCCEEDED:
             return LinkResult(result, amount_kop=amount)
+    if save_card is None:
+        save_card = bool(old and old.save_card)
     if purpose is PaymentPurpose.REPEAT:
         # За время запроса статуса бронирование могло измениться.
         start = b.start_at

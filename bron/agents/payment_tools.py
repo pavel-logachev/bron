@@ -82,13 +82,15 @@ def payment_tools(gw_for: Callable[[int], Gateway]) -> tuple[dict, list]:
                         gw_for(ctx.tenant_id),
                         b,
                         ctx.now(),
-                        save_card=(
+                        save_card=True
+                        if (
                             args.get("save_card") is True
                             and ctx.channel in (Channel.CHAT, Channel.TELEGRAM)
                             and ctx.initial_booking_id == b.id
                             and _affirmative(ctx.user_text)
                             and "сохранить карту" in _previous_reply(conv.messages or [], b.id).lower()
-                        ),
+                        )
+                        else None,
                         conversation_id=conv.id,
                     )
                 )
