@@ -29,6 +29,9 @@ class Settings(BaseSettings):
 
     telegram_bot_token: SecretStr = SecretStr("")
 
+    # Код доступа к мастеру подключения на публичном стенде. Пусто – подключение открыто.
+    onboard_code: SecretStr = SecretStr("")
+
     def yandex_auth(self) -> str:
         if self.yandex_api_key.get_secret_value():
             return f"Api-Key {self.yandex_api_key.get_secret_value()}"
