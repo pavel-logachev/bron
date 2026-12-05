@@ -187,6 +187,7 @@ def business_page(request: Request, slug: str) -> HTMLResponse:
         "business.html",
         {
             "t": t,
+            "test_mode": services_of(request).test_mode(t),
             "groups": groups,
             "chips": [x for items in groups.values() for x in items][:2],
             "session": secrets.token_urlsafe(16),

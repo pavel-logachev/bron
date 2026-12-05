@@ -261,3 +261,13 @@ def test_gateway_journal_records_call_without_arguments(tmp_path) -> None:
         time.sleep(0.05)
     assert step is not None and step.name == "create_payment" and step.duration_ms == 12
     assert "7999" not in str(step.detail)
+
+
+def test_test_mode_marked_for_client_and_owner(owner) -> None:
+    # Бизнес на тестовом магазине стенда: и клиент, и владелец видят, что оплата понарошку.
+    c, services, _gw, _key = owner
+    assert "Тестовая оплата" in c.get("/t/yulia").text
+    assert "Тестовый режим" in c.get("/owner/yulia").text
+    services.settings.yookassa_test_shop = False
+    assert "Тестовая оплата" not in c.get("/t/yulia").text
+    assert "Тестовый режим" not in c.get("/owner/yulia").text

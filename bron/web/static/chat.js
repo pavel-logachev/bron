@@ -82,6 +82,8 @@
     hold.textContent = hold.hidden ? "" : tidy(b.hold_message);
     const pay = $("b-pay");
     pay.hidden = !b.payment_url;
+    const test = $("b-test");
+    if (test) test.hidden = pay.hidden;
     if (pay.hidden) {
       pay.removeAttribute("href");
     } else {

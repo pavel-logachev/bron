@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     # MCP ЮKassa: адрес версии для хакатона и токен первого бизнеса.
     yookassa_mcp_url: str = "https://mcp.yookassa.ru/hackathon"
     yookassa_mcp_token: SecretStr = SecretStr("")
+    # Магазин из настроек тестовый (стенд хакатона): бизнесы без своего токена платят понарошку.
+    yookassa_test_shop: bool = True
 
     # Yandex AI Studio, OpenAI-совместимый API. Ключ сервисного аккаунта или IAM-токен.
     yandex_api_key: SecretStr = SecretStr("")

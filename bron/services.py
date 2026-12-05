@@ -54,6 +54,10 @@ class Services:
             return unseal(self.settings.secret_key.get_secret_value(), tenant.yookassa_token_enc)
         return self.settings.yookassa_mcp_token.get_secret_value()
 
+    def test_mode(self, tenant: Tenant) -> bool:
+        """Бизнес без своего токена работает на магазине стенда; если тот тестовый – оплата тестовая."""
+        return not tenant.yookassa_token_enc and self.settings.yookassa_test_shop
+
     def seal_token(self, token: str) -> str:
         return seal(self.settings.secret_key.get_secret_value(), token)
 

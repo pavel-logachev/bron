@@ -469,10 +469,10 @@ async def test_list_payments_refreshes_status_and_totals(owner_agent) -> None:
         anya_id = anya.id
     gw.pay(paid_id)  # Оплата прошла в ЮKassa, а у нас статус еще старый.
     llm = ScriptedLLM(
-        [[("list_payments", {"date_from": "2026-12-05", "date_to": "2026-12-05"})], "Аня оплатила."]
+        [[("list_payments", {"date_from": "2026-12-06", "date_to": "2026-12-06"})], "Аня оплатила."]
     )
     services.llm = llm
-    api.post(AGENT, json={"text": "кто оплатил сегодня?"})
+    api.post(AGENT, json={"text": "кто оплатил на завтра?"})
     result = tool_result(llm)
     assert result["totals"]["paid"] == 1 and result["totals"]["unpaid"] == 1
     paid_row = next(r for r in result["payments"] if r["booking_id"] == anya_id)
@@ -500,7 +500,7 @@ async def test_unpaid_only_counts_current_links_for_live_bookings(owner_agent) -
         keep_id = keep.id
     llm = ScriptedLLM(
         [
-            [("list_payments", {"date_from": "2026-12-05", "date_to": "2026-12-05"})],
+            [("list_payments", {"date_from": "2026-12-06", "date_to": "2026-12-06"})],
             "Один платеж ждет оплаты.",
         ]
     )
@@ -541,3 +541,20 @@ def test_owner_may_repeat_amount_from_previous_answer(owner_agent) -> None:
         assert conv is None
     api.post(AGENT, json={"text": "напомни, там было 900 ₽?"})
     assert api.get(AGENT).json()["messages"][-1]["content"] == "Повторяю: 900 ₽."
+
+
+async def test_unpaid_for_tomorrow_counts_links_created_today(owner_agent) -> None:
+    # Ссылка создана сегодня, визит завтра: «кто не оплатил на завтра» должен ее видеть.
+    api, services, gw, tid = owner_agent
+    with services.factory() as s:
+        t = s.get(Tenant, tid)
+        await get_or_create_link(s, gw, book(s, t, client=add_anya(s, tid)), NOW)
+    llm = ScriptedLLM([[("list_payments", {"date_from": "2026-12-06", "date_to": "2026-12-06"})], "Аня."])
+    services.llm = llm
+    api.post(AGENT, json={"text": "кто не оплатил на завтра?"})
+    result = tool_result(llm)
+    assert result["totals"]["unpaid"] == 1 and result["period_by"] == "дата визита"
+    llm = ScriptedLLM([[("list_payments", {"date_from": "2026-12-05", "date_to": "2026-12-05"})], "Никто."])
+    services.llm = llm
+    api.post(AGENT, json={"text": "кто не оплатил на сегодня?"})
+    assert tool_result(llm)["totals"]["unpaid"] == 0
