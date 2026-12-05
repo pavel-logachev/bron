@@ -243,6 +243,15 @@ def _working_hours(t: Tenant, service_id: int, d_from: date, d_to: date) -> list
 
 
 async def set_contact(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    with ctx.factory() as s:
+        result = set_contact_in_session(s, ctx, args)
+        if result.get("ok"):
+            s.commit()
+        return result
+
+
+def set_contact_in_session(s: Session, ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+    """Сохраняет контакт в транзакции вызывающего кода."""
     phone = normalize_phone(str(args.get("phone") or "")) if args.get("phone") else None
     email = str(args.get("email") or "").strip() or None
     if args.get("phone") and not phone:
@@ -251,35 +260,28 @@ async def set_contact(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
         return {"error": "Email не распознан"}
     if not (phone or email):
         return {"error": "Нужен телефон или email – на него придет чек"}
-    with ctx.factory() as s:
-        conv = _conv(s, ctx)
-        client = None
-        if phone:
-            client = s.scalars(
-                select(Client).where(Client.tenant_id == ctx.tenant_id, Client.phone == phone)
-            ).first()
-        if client is None and conv.client_id:
-            client = s.get(Client, conv.client_id)
-        if client is None:
-            client = Client(tenant_id=ctx.tenant_id)
-            s.add(client)
-        if args.get("name"):
-            client.name = str(args["name"])[:100]
-        if phone:
-            client.phone = phone
-        if email:
-            client.email = email
-        if ctx.channel is Channel.TELEGRAM and conv.external_id.isdigit():
-            client.telegram_chat_id = int(conv.external_id)
-        s.flush()
-        conv.client_id = client.id
-        s.commit()
-        return {
-            "ok": True,
-            "name": client.name,
-            "has_phone": bool(client.phone),
-            "has_email": bool(client.email),
-        }
+    conv = _conv(s, ctx)
+    client = None
+    if phone:
+        client = s.scalars(
+            select(Client).where(Client.tenant_id == ctx.tenant_id, Client.phone == phone)
+        ).first()
+    if client is None and conv.client_id:
+        client = s.get(Client, conv.client_id)
+    if client is None:
+        client = Client(tenant_id=ctx.tenant_id)
+        s.add(client)
+    if args.get("name"):
+        client.name = str(args["name"])[:100]
+    if phone:
+        client.phone = phone
+    if email:
+        client.email = email
+    if ctx.channel is Channel.TELEGRAM and conv.external_id.isdigit():
+        client.telegram_chat_id = int(conv.external_id)
+    s.flush()
+    conv.client_id = client.id
+    return {"ok": True, "name": client.name, "has_phone": bool(client.phone), "has_email": bool(client.email)}
 
 
 def booking_info(b: Booking, tz: str) -> dict[str, Any]:
