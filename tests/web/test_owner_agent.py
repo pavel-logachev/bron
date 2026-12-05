@@ -232,6 +232,39 @@ def test_saturday_time_off_changes_slots_only_after_confirmation(owner_agent) ->
     assert not any(at(12, day=12) <= start < at(15, day=12) for start in free())
 
 
+def test_close_this_saturday_until_last_master_finishes(owner_agent) -> None:
+    api, services, _, tid = owner_agent
+    services.llm = ScriptedLLM([])  # дата и конец смены не зависят от догадки модели
+    with services.factory() as s:
+        s.add(
+            Staff(
+                tenant_id=tid, name="Елена", hours=[WorkingHours(weekday=5, start=time(10), end=time(21, 30))]
+            )
+        )
+        s.commit()
+    response = api.post(AGENT, json={"text": "Закрой мне субботу после 15:00"}).json()
+    [proposal] = response["proposals"]
+    assert "5 декабря 2026 с 15:00 до 21:30" in proposal["summary"]
+    with services.factory() as s:
+        assert s.scalars(select(TimeOff)).all() == []
+    assert api.post(f"{PROPOSALS}/{proposal['id']}/confirm").json()["status"] == "confirmed"
+    with services.factory() as s:
+        intervals = s.scalars(select(TimeOff)).all()
+        assert len(intervals) == 2
+        assert all(x.end_at == to_db(at(21, 30, day=5)) for x in intervals)
+
+
+def test_close_saturday_after_start_asks_for_date(owner_agent, monkeypatch) -> None:
+    import bron.web.owner_agent as web
+
+    api, services, _, _ = owner_agent
+    monkeypatch.setattr(web, "utcnow", lambda: at(15, day=5))
+    services.llm = ScriptedLLM([])
+    response = api.post(AGENT, json={"text": "Закрой субботу после 15:00"}).json()
+    assert response["proposals"] == []
+    assert "сегодня" in response["reply"] and "12 декабря" in response["reply"]
+
+
 def test_rejected_proposal_cannot_be_confirmed(owner_agent) -> None:
     api, services, _, _ = owner_agent
     [p] = propose_saturday(api, services)["proposals"]
@@ -449,11 +482,45 @@ async def test_list_payments_refreshes_status_and_totals(owner_agent) -> None:
         assert s.get(Booking, anya_id).status is BookingStatus.PAID
 
 
+async def test_unpaid_only_counts_current_links_for_live_bookings(owner_agent) -> None:
+    api, services, gw, tid = owner_agent
+    with services.factory() as s:
+        t = s.get(Tenant, tid)
+        keep = book(s, t, name="Коррекция", start=at(12))
+        canceled = book(s, t, name="Коррекция", start=at(14))
+        expired = book(s, t, start=at(17))
+        for b in (keep, canceled, expired):
+            await get_or_create_link(s, gw, b, NOW)
+        old = s.scalars(select(PaymentRecord).where(PaymentRecord.booking_id == keep.id)).one()
+        old.superseded = True
+        canceled.status = BookingStatus.CANCELLED
+        expired.status = BookingStatus.EXPIRED
+        s.commit()
+        await get_or_create_link(s, gw, keep, NOW)
+        keep_id = keep.id
+    llm = ScriptedLLM(
+        [
+            [("list_payments", {"date_from": "2026-12-05", "date_to": "2026-12-05"})],
+            "Один платеж ждет оплаты.",
+        ]
+    )
+    services.llm = llm
+    api.post(AGENT, json={"text": "Кто не оплатил?"})
+    result = tool_result(llm)
+    assert result["totals"]["unpaid"] == 1
+    assert [(p["booking_id"], p["old_link"]) for p in result["payments"]] == [(keep_id, False)]
+
+
 def test_bookings_totals_separate_statuses(owner_agent) -> None:
     api, services, _, tid = owner_agent
     with services.factory() as s:
         t = s.get(Tenant, tid)
         book(s, t, client=add_anya(s, tid))
+        cancelled = book(s, t, name="Коррекция", start=at(17))
+        expired = book(s, t, name="Коррекция", start=at(18, 30))
+        cancelled.status = BookingStatus.CANCELLED
+        expired.status = BookingStatus.EXPIRED
+        s.commit()
     llm = ScriptedLLM(
         [[("list_bookings", {"date_from": "2026-12-06", "date_to": "2026-12-06"})], "Одна запись."]
     )
@@ -462,6 +529,8 @@ def test_bookings_totals_separate_statuses(owner_agent) -> None:
     totals = tool_result(llm)["totals"]
     assert totals["bookings"] == 1 and totals["waiting_payment"] == 1 and totals["paid_bookings"] == 0
     assert totals["by_status"] == {"ждет оплаты": 1}
+    assert totals["inactive_by_status"] == {"отменена": 1, "снята без оплаты": 1}
+    assert [b["status"] for b in tool_result(llm)["bookings"]] == ["hold"]
 
 
 def test_owner_may_repeat_amount_from_previous_answer(owner_agent) -> None:

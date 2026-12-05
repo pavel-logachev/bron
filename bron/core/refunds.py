@@ -184,7 +184,13 @@ def _lock_payment(s: Session, payment_id: int) -> None:
 
 
 def _reserve(
-    s: Session, payment: PaymentRecord, amount_kop: int | None, now: datetime, reason: str
+    s: Session,
+    payment: PaymentRecord,
+    amount_kop: int | None,
+    now: datetime,
+    reason: str,
+    *,
+    expected_remaining_kop: int | None = None,
 ) -> tuple[RefundRecord, dict, str]:
     try:
         _lock_payment(s, payment.id)
@@ -203,6 +209,10 @@ def _reserve(
         if unknown is not None:
             raise RefundError("unknown", "Исход предыдущего возврата неизвестен, дождитесь сверки с ЮKassa")
         remaining = refund_remaining(s, payment)
+        if expected_remaining_kop is not None and remaining != expected_remaining_kop:
+            raise RefundError(
+                "refund_limit", "Сумма к возврату изменилась. Проверьте задачу и подтвердите заново"
+            )
         amount = remaining if amount_kop is None else amount_kop
         if type(amount) is not int or not 0 < amount <= remaining:
             raise RefundError(
@@ -340,12 +350,16 @@ async def refund_payment(
     amount_kop: int | None,
     now: datetime,
     reason: str,
+    *,
+    expected_remaining_kop: int | None = None,
 ) -> RefundRecord:
     """Выполняет подтвержденное действие владельца. Не вызывать из инструментов клиента."""
     # Без связи остаток проверит ЮKassa, отказ вернется владельцу понятной ошибкой.
     with contextlib.suppress(Transport):
         await sync_remote_refunds(s, gw, payment_record, now)
-    record, receipt, payment_id = _reserve(s, payment_record, amount_kop, now, reason)
+    record, receipt, payment_id = _reserve(
+        s, payment_record, amount_kop, now, reason, expected_remaining_kop=expected_remaining_kop
+    )
     try:
         remote = await gw.create_refund(
             payment_id=payment_id,
@@ -565,17 +579,13 @@ async def reconcile_day(
             local_record = local_refund if is_refund else local
             local_amount = local_record.amount_kop if local_record is not None else None
             flags = []
-            if booking is None:
-                flags.append(ReconciliationFlag.MISSING_BOOKING)
-            elif (
-                not is_refund
-                and remote.status == PaymentStatus.SUCCEEDED
-                and booking.status not in _PAID_STATES
-            ):
-                flags.append(ReconciliationFlag.BOOKING_NOT_PAID)
-            if local_amount is not None and remote.amount_kop != local_amount:
-                flags.append(ReconciliationFlag.AMOUNT_MISMATCH)
             if remote.status == "succeeded":
+                if booking is None:
+                    flags.append(ReconciliationFlag.MISSING_BOOKING)
+                elif not is_refund and booking.status not in _PAID_STATES:
+                    flags.append(ReconciliationFlag.BOOKING_NOT_PAID)
+                if local_amount is not None and remote.amount_kop != local_amount:
+                    flags.append(ReconciliationFlag.AMOUNT_MISMATCH)
                 if is_refund:
                     refunded += remote.amount_kop
                 else:

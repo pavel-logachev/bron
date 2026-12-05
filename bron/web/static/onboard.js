@@ -70,7 +70,7 @@
   function renderServices() {
     const list = $("svc-list");
     list.innerHTML = "";
-    $("svc-count").textContent = `· ${draft.services.length}`;
+    $("svc-count").textContent = `(${draft.services.length})`;
     draft.services.forEach((s, idx) => {
       const el = document.createElement("div");
       el.className = "svc";
@@ -89,9 +89,13 @@
 
       const row = document.createElement("div");
       row.className = "row";
+      const duration = num(s.duration_min, 5, 600, 5, (v) => { s.duration_min = v; });
+      duration.required = true;
+      duration.classList.add("duration");
+      duration.setAttribute("aria-describedby", "duration-help");
       row.append(
         field(s.price_from ? "Цена от, ₽" : "Цена, ₽", num(rub(s.price_kop), 1, 1000000, 1, (v) => { s.price_kop = v * 100; })),
-        field("Минут", num(s.duration_min, 15, 600, 15, (v) => { s.duration_min = v; })),
+        field("Минут", duration),
       );
       const kind = document.createElement("select");
       kind.className = "input";
@@ -159,12 +163,15 @@
       $("biz-address").value = draft.address || "";
       $("w-start").value = draft.work_start;
       $("w-end").value = draft.work_end;
+      $("masters").value = draft.masters;
       const notes = $("global-notes");
       notes.hidden = !draft.notes.length;
       notes.textContent = draft.notes.join(". ");
       renderDays();
       renderServices();
       $("draft-state").textContent = "";
+      $("yk-token").required = false;
+      setShopMode();
       step(2);
     } catch (e) {
       $("draft-state").textContent = e.message;
@@ -174,10 +181,35 @@
   });
 
   $("back").addEventListener("click", () => step(1));
+  const setShopMode = () => {
+    const own = Boolean($("yk-token").value.trim());
+    $("shop-mode").hidden = own || $("yk-token").required;
+    $("create").textContent = own || $("yk-token").required ? "Запустить запись" : "Запустить в тестовом режиме";
+  };
+  $("yk-token").addEventListener("input", setShopMode);
+  $("connect-shop").addEventListener("click", () => {
+    $("create-state").textContent = "";
+    $("shop-setup").open = true;
+    // Вернулись из демо: новый бизнес создаем только со своим токеном.
+    $("yk-token").required = true;
+    setShopMode();
+    step(2);
+    $("shop-setup").querySelector("summary").focus({preventScroll: true});
+  });
 
   $("create").addEventListener("click", async () => {
     const name = $("biz-name").value.trim();
     if (!name) { $("biz-name").focus(); return; }
+    if ($("yk-token").required && !$("yk-token").value.trim()) {
+      $("shop-setup").open = true;
+      $("create-state").textContent = "Вставьте токен своего магазина ЮKassa.";
+      $("yk-token").focus();
+      return;
+    }
+    for (const input of [$("masters"), ...$("svc-list").querySelectorAll(".duration")]) {
+      if (!input.reportValidity()) return;
+    }
+    draft.masters = $("masters").valueAsNumber;
     draft.work_start = $("w-start").value;
     draft.work_end = $("w-end").value;
     $("create").disabled = true;
@@ -185,15 +217,16 @@
     try {
       const r = await post("/api/onboard/create", {name, address: $("biz-address").value, yookassa_token: $("yk-token").value, draft, code: code()});
       $("yk-token").value = "";
+      setShopMode();
       clearInterval(tick);
       const took = started ? fmt((Date.now() - started) / 1000) : "";
-      $("done-title").textContent = `«${r.name}» принимает записи с предоплатой. ${r.services}\u00a0услуг, подключено за\u00a0${took}`;
+      $("done-title").textContent = r.own_shop ? `Страница записи создана: «${r.name}»` : `Тестовая запись подключена: «${r.name}»`;
+      if (took) $("timer").textContent = took;
       $("l-page").href = r.page; $("l-page").textContent = r.page;
       $("l-mcp").textContent = r.mcp;
-      $("l-owner").textContent = r.owner;
-      $("shop-note").textContent = r.own_shop
-        ? "Оплаты идут в ваш магазин ЮKassa через его MCP-сервер."
-        : "Оплаты идут в демо-магазин стенда. Свой магазин подключается токеном MCP.";
+      $("demo-notice").hidden = r.own_shop;
+      $("shop-note").hidden = !r.own_shop;
+      $("open-owner").href = r.owner;
       $("open-page").href = r.page;
       step(3);
     } catch (e) {
@@ -204,8 +237,11 @@
   });
 
   document.querySelectorAll("[data-copy]").forEach((b) => b.addEventListener("click", async () => {
-    await navigator.clipboard.writeText($(b.dataset.copy).textContent);
+    const target = $(b.dataset.copy);
+    await navigator.clipboard.writeText(target.href || target.textContent);
+    const label = b.textContent;
     b.textContent = "Скопировано";
-    setTimeout(() => { b.textContent = "Копировать"; }, 1500);
+    b.disabled = true;
+    setTimeout(() => { b.textContent = label; b.disabled = false; }, 1500);
   }));
 })();

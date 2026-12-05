@@ -1,7 +1,7 @@
 """Подключение бизнеса из текстового прайса (SPEC S5).
 
 Модель читает прайс как есть и раскладывает его в черновик каталога через вызов инструмента.
-Код проверяет и нормализует каждое поле: цены положительные, длительность кратна 15 минутам,
+Код проверяет и нормализует каждое поле: цены положительные, длительность кратна 5 минутам,
 предоплата не больше цены. Все, что модель угадала, помечается для владельца.
 Бизнес появляется только после подтверждения владельцем.
 """
@@ -126,8 +126,13 @@ def _hhmm(value: Any, default: str) -> str:
     return f"{int(m[1]):02d}:{m[2]}"
 
 
-def _round15(minutes: int) -> int:
-    return max(15, min(600, round(minutes / 15) * 15))
+MIN_DURATION = 5
+MAX_DURATION = 600
+DURATION_STEP = 5
+
+
+def _draft_duration(minutes: int) -> int:
+    return max(MIN_DURATION, min(MAX_DURATION, round(minutes / DURATION_STEP) * DURATION_STEP))
 
 
 def normalize(raw: dict[str, Any], default_prepay_percent: int = 30) -> CatalogDraft:
@@ -151,9 +156,10 @@ def normalize(raw: dict[str, Any], default_prepay_percent: int = 30) -> CatalogD
             notes.append("длительность оценена, проверьте")
         if duration <= 0:
             duration = 60
-        if _round15(duration) != duration:
-            notes.append(f"длительность округлена до {_round15(duration)} мин")
-        duration = _round15(duration)
+        rounded = _draft_duration(duration)
+        if rounded != duration:
+            notes.append(f"длительность округлена до {rounded} мин")
+        duration = rounded
         prepay_kind, prepay_value = PrepayKind.PERCENT.value, default_prepay_percent
         if item.get("prepay_rub"):
             fixed = round(float(item["prepay_rub"]) * RUB)
@@ -276,6 +282,12 @@ def create_tenant(
     s: Session, draft: CatalogDraft, *, name: str, address: str = "", yookassa_token_enc: str = ""
 ) -> Tenant:
     """Создает бизнес из подтвержденного владельцем черновика. Повторно проверяет все поля."""
+    if type(draft.masters) is not int or not 1 <= draft.masters <= 10:
+        raise OnboardError("Укажите число мастеров от 1 до 10")
+    for service in draft.services:
+        minutes = service.duration_min
+        if type(minutes) is not int or not MIN_DURATION <= minutes <= MAX_DURATION or minutes % DURATION_STEP:
+            raise OnboardError(f"Укажите число минут, кратное 5, от 5 до 600: «{service.name}»")
     checked = normalize(
         {
             "services": [

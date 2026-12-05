@@ -30,7 +30,17 @@
   const YK = {pending: "ожидает оплаты", succeeded: "проведен", canceled: "отменен", waiting_for_capture: "ждет подтверждения"};
   const BADGE = {paid: "paid", done: "paid", hold: "", cancel_requested: "bad"};
 
+  let taskSnapshot = "";
+  const money = (kop) => `${(kop / 100).toLocaleString("ru-RU", {maximumFractionDigits: 2})}\u00a0₽`;
+  const kopecks = (value) => {
+    const match = /^(\d+)(?:[,.](\d{1,2}))?$/.exec(value.trim());
+    return match ? Number(match[1]) * 100 + Number((match[2] || "").padEnd(2, "0")) : 0;
+  };
+
   function renderTasks(tasks) {
+    const snapshot = JSON.stringify(tasks);
+    if (snapshot === taskSnapshot) return;
+    taskSnapshot = snapshot;
     const box = $("tasks");
     box.innerHTML = "";
     $("tasks-count").textContent = tasks.length || "";
@@ -41,34 +51,57 @@
       card.append(el("div", "", nb(t.text)));
       const meta = el("div", "task-meta");
       if (t.booking) {
-        meta.append(el("span", "", `${t.booking.client}, ${t.booking.phone}`));
+        meta.append(el("span", "", [t.booking.client, t.booking.phone].filter(Boolean).join(", ")));
         meta.append(el("span", "", `${t.booking.service}, ${t.booking.label}`));
       }
       meta.append(el("span", "", `Задача от ${t.created}`));
       card.append(meta);
       const actions = el("div", "task-actions");
-      if (t.refundable_rub > 0) {
+      if (t.refund) {
         const amount = el("input", "input");
-        amount.type = "number"; amount.min = 1; amount.max = t.refundable_rub; amount.value = t.refundable_rub;
-        amount.inputMode = "numeric";
+        amount.type = "text";
+        amount.inputMode = "decimal";
+        amount.value = String(t.refund.amount_kop / 100).replace(".", ",");
         const lbl = el("label", "amount", "Сумма возврата");
         const unit = el("span", "unit");
         unit.append(amount);
         lbl.append(unit);
-        const btn = el("button", "btn", `Вернуть ${nb(t.refundable)}`);
+        const btn = el("button", "btn", `Вернуть ${nb(t.refund.amount)}`);
         btn.type = "button";
-        amount.addEventListener("input", () => { btn.textContent = `Вернуть ${nb(Number(amount.value).toLocaleString("ru-RU"))}\u00a0₽`; });
+        amount.addEventListener("input", () => {
+          const kop = kopecks(amount.value);
+          btn.textContent = kop > 0 && kop <= t.refund.amount_kop ? `Вернуть ${money(kop)}` : "Вернуть деньги";
+        });
         btn.addEventListener("click", async () => {
-          btn.disabled = true;
+          const kop = kopecks(amount.value);
+          if (kop <= 0 || kop > t.refund.amount_kop) {
+            toast(`Укажите сумму больше нуля и не больше ${nb(t.refund.amount)}`);
+            amount.focus();
+            return;
+          }
+          const booking = t.booking ? ` по записи №${t.booking.id}` : "";
+          if (!window.confirm(`Вернуть клиенту ${money(kop)}${booking} через ЮKassa?`)) return;
+          btn.disabled = dismiss.disabled = amount.disabled = true;
           try {
-            const r = await api(`/tasks/${t.id}/refund`, {method: "POST", body: JSON.stringify({amount_rub: Number(amount.value)})});
-            toast(r.status === "succeeded" ? `Возврат ${nb(r.amount)} проведен в ЮKassa, клиент получит чек` : `Возврат ${nb(r.amount)} отправлен в ЮKassa, статус: ${r.status}`);
-            load();
-          } catch (e) { toast(e.message); btn.disabled = false; }
+            const r = await api(`/tasks/${t.id}/refund`, {method: "POST", body: JSON.stringify({
+              payment_id: t.refund.payment_id,
+              amount_kop: kop,
+              expected_remaining_kop: t.refund.amount_kop,
+            })});
+            const msg = {
+              succeeded: `ЮKassa подтвердила возврат ${nb(r.amount)}`,
+              pending: `Результат возврата ${nb(r.amount)} уточняется в ЮKassa. Не повторяйте действие.`,
+              canceled: "ЮKassa отклонила возврат.",
+            };
+            toast(msg[r.status] || "Проверьте результат возврата в ЮKassa.");
+          } catch (e) { toast(e.message); }
+          finally { btn.disabled = dismiss.disabled = amount.disabled = false; load(); }
         });
         actions.append(lbl, btn);
+      } else if (t.kind !== "handoff") {
+        card.append(el("p", "task-meta refund-help", "Возврат сейчас недоступен. Проверьте статус платежа или возврата в ЮKassa."));
       }
-      const dismiss = el("button", "btn ghost", t.refundable_rub > 0 ? "Закрыть без возврата" : "Готово");
+      const dismiss = el("button", "btn ghost", t.kind === "handoff" ? "Готово" : "Закрыть задачу без возврата");
       dismiss.type = "button";
       dismiss.addEventListener("click", async () => {
         dismiss.disabled = true;
@@ -143,6 +176,48 @@
     }
   }
 
+  function operation(row) {
+    return row.kind.charAt(0).toUpperCase() + row.kind.slice(1);
+  }
+
+  function issueText(row) {
+    return row.flags.join("; ") + (row.local_amount ? `. В «Брони»: ${nb(row.local_amount)}` : "");
+  }
+
+  function renderOperations(rows) {
+    const group = el("div", "rec-operations");
+    const table = el("table", "rec-table");
+    const head = el("tr");
+    for (const h of ["Время", "Операция", "Запись", "Статус ЮKassa", "Сумма", "Расхождение"]) {
+      const th = el("th", h === "Сумма" ? "num" : "", h);
+      th.scope = "col";
+      head.append(th);
+    }
+    table.createTHead().append(head);
+    const body = table.createTBody();
+    const cards = el("ul", "rec-cards");
+    for (const row of rows) {
+      const status = YK[row.status] || row.status;
+      const booking = row.booking_id ? `№${row.booking_id}` : "";
+      const amount = nb(row.amount);
+      const issue = issueText(row);
+      const tr = el("tr", issue ? "issue" : "");
+      tr.append(el("td", "", row.time || "–"), el("td", "", operation(row)), el("td", "", booking || "Нет записи"),
+        el("td", "", status || "–"), el("td", "num", amount || "–"), el("td", "flag", issue));
+      body.append(tr);
+      const card = el("li", "rec-card");
+      const title = el("div", "rec-card-title");
+      title.append(el("strong", "", operation(row)), el("strong", "", amount));
+      card.append(title);
+      const meta = [status, booking ? `запись ${booking}` : "", row.time].filter(Boolean).join(", ");
+      if (meta) card.append(el("div", "muted small", meta));
+      if (issue) card.append(el("div", "flag", issue));
+      cards.append(card);
+    }
+    group.append(table, cards);
+    return group;
+  }
+
   async function reconcile() {
     const box = $("rec");
     const btn = $("rec-run");
@@ -160,23 +235,21 @@
       if (r.issues) iss.append(el("b", "", String(r.issues)));
       sum.append(iss);
       box.append(sum);
-      if (r.rows.length) {
-        const wrap = el("div", "rec-wrap");
-        const table = el("table", "rec-table");
-        const head = el("tr");
-        for (const h of ["Время", "Операция", "Запись", "Статус ЮKassa", "Сумма", "Расхождение"]) head.append(el("th", h === "Сумма" ? "num" : "", h));
-        table.append(head);
-        for (const row of r.rows) {
-          const tr = el("tr", row.flags.length ? "issue" : "");
-          tr.append(el("td", "", row.time), el("td", "", row.kind), el("td", "", row.booking_id ? `№${row.booking_id}` : "–"),
-            el("td", "", YK[row.status] || row.status), el("td", "num", nb(row.amount)));
-          const f = el("td", "flag", row.flags.join(", "));
-          tr.append(f);
-          table.append(tr);
-        }
-        wrap.append(table);
-        box.append(wrap);
+      const attention = r.rows.filter((row) => row.flags.length);
+      const complete = r.rows.filter((row) => !row.flags.length && row.status === "succeeded");
+      const noAction = r.rows.filter((row) => !row.flags.length && row.status !== "succeeded");
+      if (attention.length) {
+        box.append(el("h3", "rec-heading", "Сначала проверьте"), renderOperations(attention));
       }
+      if (complete.length) {
+        box.append(el("h3", "rec-heading", "Проведенные операции без расхождений"), renderOperations(complete));
+      }
+      if (noAction.length) {
+        const details = el("details", "rec-other");
+        details.append(el("summary", "", `Не требуют действий (${noAction.length})`), renderOperations(noAction));
+        box.append(details);
+      }
+      if (!r.rows.length) box.append(el("p", "empty", "За выбранный день операций нет."));
     } catch (e) {
       box.innerHTML = "";
       box.append(el("p", "flag", e.message));

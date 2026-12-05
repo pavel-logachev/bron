@@ -11,13 +11,22 @@ from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
-from bron.agents.tools import local_label, rub
+from bron.agents.tools import local_label
+from bron.agents.tools import rub as agent_rub
 from bron.core.booking import Booking, BookingStatus
-from bron.core.journal import AgentStep, OwnerTask
+from bron.core.journal import AgentStep, OwnerTask, OwnerTaskKind
 from bron.core.models import Tenant
 from bron.core.payments import PaymentRecord, PaymentStatus
-from bron.core.refunds import RefundError, reconcile_day, refund_payment, refund_remaining
+from bron.core.refunds import (
+    ReconciliationFlag,
+    RefundError,
+    _booking_payments,
+    reconcile_day,
+    refund_payment,
+    refund_remaining,
+)
 from bron.core.timeutil import from_db, to_db, utcnow
 from bron.services import Services
 from bron.web.routes import templates
@@ -30,10 +39,11 @@ STATUS_RU = {
     "paid": "оплачена",
     "expired": "снята без оплаты",
     "cancelled": "отменена",
-    "cancel_requested": "отменена клиентом",
+    "cancel_requested": "клиент просит отмену",
     "refunded": "возврат",
     "done": "визит состоялся",
 }
+MONEY_TASKS = (OwnerTaskKind.REFUND_REQUEST, OwnerTaskKind.LATE_PAYMENT, OwnerTaskKind.SUPERSEDED_PAYMENT)
 TASK_RU = {
     "refund_request": "Отмена оплаченной записи",
     "late_payment": "Оплата пришла после снятия брони",
@@ -65,6 +75,9 @@ STEP_RU = {
 
 class RefundIn(BaseModel):
     amount_rub: int | None = Field(default=None, ge=1)
+    amount_kop: int | None = Field(default=None, ge=1, strict=True)
+    payment_id: int | None = Field(default=None, ge=1, lt=2**63, strict=True)
+    expected_remaining_kop: int | None = Field(default=None, ge=1, strict=True)
 
 
 def _tenant(services: Services, slug: str, key: str | None) -> Tenant:
@@ -97,6 +110,10 @@ def owner_page(request: Request, slug: str) -> HTMLResponse:
         "owner.html",
         {"t": t, "page_url": f"{base}/t/{t.slug}", "mcp_url": f"{base}/t/{t.slug}/mcp"},
     )
+
+
+def rub(kop: int) -> str:
+    return agent_rub(kop).replace(".", ",")
 
 
 def _phone(p: str | None) -> str:
@@ -168,11 +185,13 @@ def owner_state(request: Request, slug: str, x_owner_key: str = Header(default="
         task_rows = []
         for task in tasks:
             b = s.get(Booking, task.booking_id) if task.booking_id else None
-            refundable = 0
-            if task.kind.value != "handoff" and b is not None:
-                rec = _refund_target(s, task, b)
-                if rec is not None:
-                    refundable = refund_remaining(s, rec)
+            if b is not None and b.tenant_id != t.id:
+                b = None
+            refund = None
+            if b is not None and (rec := _refund_target(s, task, b)) is not None:
+                remaining = refund_remaining(s, rec)
+                if remaining > 0:
+                    refund = {"payment_id": rec.id, "amount_kop": remaining, "amount": rub(remaining)}
             task_rows.append(
                 {
                     "id": task.id,
@@ -181,8 +200,7 @@ def owner_state(request: Request, slug: str, x_owner_key: str = Header(default="
                     "text": task.text,
                     "created": from_db(task.created_at).astimezone(ZoneInfo(tz)).strftime("%d.%m %H:%M"),
                     "booking": _booking_row(b, tz) if b else None,
-                    "refundable_rub": refundable // 100,
-                    "refundable": rub(refundable) if refundable else "",
+                    "refund": refund,
                 }
             )
         steps = list(
@@ -219,14 +237,26 @@ def owner_state(request: Request, slug: str, x_owner_key: str = Header(default="
         }
 
 
-def _refund_target(s, task: OwnerTask, b: Booking) -> PaymentRecord | None:
+def _refund_target(s: Session, task: OwnerTask, b: Booking) -> PaymentRecord | None:
+    if task.kind not in MONEY_TASKS or b.tenant_id != task.tenant_id:
+        return None
     if task.payment_id:
-        return s.get(PaymentRecord, task.payment_id)
-    return s.scalars(
-        select(PaymentRecord)
-        .where(PaymentRecord.booking_id == b.id, PaymentRecord.status == PaymentStatus.SUCCEEDED)
-        .order_by(PaymentRecord.id.desc())
-    ).first()
+        rec = s.get(PaymentRecord, task.payment_id)
+    elif task.kind is OwnerTaskKind.REFUND_REQUEST:
+        # В старой задаче без номера нельзя выбирать произвольный платеж записи.
+        candidates = _booking_payments(s, b)
+        rec = candidates[0] if len(candidates) == 1 else None
+    else:
+        return None
+    if (
+        rec is not None
+        and rec.tenant_id == task.tenant_id
+        and rec.booking_id == b.id
+        and rec.status is PaymentStatus.SUCCEEDED
+        and rec.yk_payment_id
+    ):
+        return rec
+    return None
 
 
 @router.post("/api/owner/{slug}/tasks/{task_id}/refund")
@@ -243,15 +273,23 @@ async def owner_refund(
         b = s.get(Booking, task.booking_id)
         rec = _refund_target(s, task, b) if b else None
         if rec is None:
-            raise HTTPException(409, "По этой записи нет подтвержденной оплаты")
+            raise HTTPException(409, "Для этой задачи не найден подтвержденный платеж")
+        if body.payment_id is not None and body.payment_id != rec.id:
+            raise HTTPException(409, "Платеж в задаче изменился. Проверьте задачу и подтвердите заново")
+        if body.amount_kop is not None and body.amount_rub is not None:
+            raise HTTPException(422, "Укажите сумму возврата только один раз")
+        amount = body.amount_kop if body.amount_rub is None else body.amount_rub * 100
+        if task.payment_id is None:
+            task.payment_id = rec.id
         try:
             refund = await refund_payment(
                 s,
                 services.gateway(t.id),
                 rec,
-                body.amount_rub * 100 if body.amount_rub else None,
+                amount,
                 utcnow(),
                 f"Решение владельца по задаче №{task.id}",
+                expected_remaining_kop=body.expected_remaining_kop,
             )
         except (RefundError, YooKassaError) as e:
             raise HTTPException(409, getattr(e, "message", None) or str(e)) from e
@@ -303,23 +341,34 @@ async def owner_reconcile(
             for p in s.scalars(select(PaymentRecord).where(PaymentRecord.tenant_id != t.id))
             if p.yk_payment_id
         }
-        rows = []
+        ranked_rows = []
         for r in rec.rows:
             if r.yk_payment_id in other and r.yk_payment_id not in own:
                 continue  # операция другого бизнеса на общем тестовом магазине стенда
-            rows.append(
-                {
-                    "kind": {"payment": "оплата", "refund": "возврат", "booking": "запись"}[r.kind],
-                    "booking_id": r.booking_id,
-                    "status": r.status or "",
-                    "amount": rub(r.amount_kop) if r.amount_kop else "",
-                    "time": from_db(r.created_at).astimezone(ZoneInfo(t.timezone)).strftime("%H:%M")
-                    if r.created_at
-                    else "",
-                    "flags": [FLAG_RU.get(f.value, f.value) for f in r.flags],
-                }
+            priority = (
+                0
+                if ReconciliationFlag.MISSING_BOOKING in r.flags
+                or ReconciliationFlag.AMOUNT_MISMATCH in r.flags
+                else 1
+                if r.flags
+                else 2
             )
-        rows.sort(key=lambda r: r["time"])
+            row = {
+                "kind": {"payment": "оплата", "refund": "возврат", "booking": "запись"}[r.kind],
+                "booking_id": r.booking_id,
+                "status": r.status or "",
+                "amount": rub(r.amount_kop) if r.amount_kop else "",
+                "time": from_db(r.created_at).astimezone(ZoneInfo(t.timezone)).strftime("%H:%M")
+                if r.created_at
+                else "",
+                "flags": [FLAG_RU.get(f.value, f.value) for f in r.flags],
+                "local_amount": rub(r.local_amount_kop)
+                if ReconciliationFlag.AMOUNT_MISMATCH in r.flags and r.local_amount_kop is not None
+                else "",
+            }
+            ranked_rows.append((priority, row))
+        ranked_rows.sort(key=lambda item: (item[0], item[1]["time"]))
+        rows = [row for _, row in ranked_rows]
         return {
             "day": d.isoformat(),
             "received": rub(rec.received_kop),

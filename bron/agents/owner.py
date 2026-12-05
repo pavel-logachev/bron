@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from functools import partial
 from typing import Literal, overload
 from zoneinfo import ZoneInfo
@@ -13,10 +14,11 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from bron.agents.client import HISTORY, MAX_STEPS, _days_hint, allowed_amounts, amounts_in, tidy
-from bron.agents.owner_actions import PROPOSAL_SCHEMAS, PROPOSAL_TOOLS
+from bron.agents.owner_actions import PROPOSAL_SCHEMAS, PROPOSAL_TOOLS, propose_time_off
 from bron.agents.owner_tools import (
     SCHEMAS,
     ToolInputError,
+    day_label,
     find_client,
     list_bookings,
     list_payments,
@@ -41,10 +43,11 @@ def system_prompt(t: Tenant, now: datetime) -> str:
 Сейчас {WEEKDAYS_FULL[local.weekday()]} {local.day} {MONTHS[local.month - 1]} {local:%Y %H:%M}, часовой пояс {t.timezone}.
 Ближайшие дни: {_days_hint(now, t.timezone)}.
 Сам читай записи, задачи, оплаты, возвраты и чеки через инструменты.
-Кто оплатил или не оплатил, сколько ждет оплаты – list_payments: он заново проверяет неоплаченные в ЮKassa. Записи и загрузка по дате визита – list_bookings, его totals уже разделяют статусы, не смешивай оплаченные, ждущие оплаты и снятые. Деньги, фактически поступившие в ЮKassa, – money_summary.
+Кто оплатил или ждет оплаты – list_payments: используй totals.unpaid для ожидаемых оплат, не считай отмененные операции; status_unverified означает, что свежий статус неизвестен. Записи и загрузка по дате визита – list_bookings: totals.bookings и bookings только для действующих, completed_bookings для состоявшихся, inactive_by_status для снятых и отмененных. Не складывай эти группы в число действующих записей. Деньги, фактически поступившие в ЮKassa, – money_summary.
 Спорные случаи (оплата после снятия брони, старая ссылка, просьба о возврате) – list_tasks. Решение по деньгам принимает владелец: предложи вариант, но не решай за него.
 Называй клиентов по имени, суммы и итоги бери из totals инструментов.
 Для «верни Ане предоплату» вызови propose_refund с query «Аня». Если найдено несколько клиентов или записей, попроси уточнить и не выбирай сама. Номер записи передавай только если он однозначно известен.
+При «закрой [день] после [время]» без уточненной даты, если сегодня этот день и время еще не наступило, выбирай сегодня; если время уже наступило, уточни, закрыть остаток сегодняшнего дня или следующий такой день. В другие дни бери ближайший указанный день. При «после» не передавай time_to: инструмент определит конец рабочего дня, не 23:59.
 «В субботу с 12 до 15 занята» – подготовь закрытие с 12:00 до 15:00 в ближайшую субботу, когда этот интервал еще не начался, если владелец не указал другую дату.
 «За неделю» без уточнения – последние семь местных дат, с {first.isoformat()} по {local.date().isoformat()} включительно.
 В финансовой сводке назови получено, возвращено, чистыми, число оплаченных записей. Если есть операции без записи, покажи их отдельной строкой «Платежи без записи» и не смешивай с итогами бизнеса.
@@ -59,6 +62,53 @@ def system_prompt(t: Tenant, now: datetime) -> str:
 class OwnerReply:
     text: str
     proposals: list[dict]
+
+
+_WEEKDAYS_ACC = ("понедельник", "вторник", "среду", "четверг", "пятницу", "субботу", "воскресенье")
+_CLOSE_FROM = re.compile(
+    rf"(?:закрой(?:те)?|закрыть) (?:мне )?(?:в )?({'|'.join(_WEEKDAYS_ACC)}) после (\d{{1,2}})(?::(\d{{2}}))?[.! ]*",
+    re.IGNORECASE,
+)
+
+
+async def _close_from(ctx: ToolContext, text: str, timezone: str) -> OwnerReply | None:
+    match = _CLOSE_FROM.fullmatch(text.strip())
+    if not match:
+        return None
+    try:
+        start = time(int(match[2]), int(match[3] or 0))
+    except ValueError:
+        return OwnerReply("Укажите время в формате ЧЧ:ММ.", [])
+    local = ctx.now().astimezone(ZoneInfo(timezone))
+    days = (_WEEKDAYS_ACC.index(match[1].lower()) - local.weekday()) % 7
+    if days == 0 and local.time() >= start:
+        next_day = local.date() + timedelta(days=7)
+        return OwnerReply(
+            f"Закрыть оставшееся время сегодня или {day_label(next_day)} после {start:%H:%M}?", []
+        )
+    try:
+        result = await propose_time_off(
+            ctx, {"date": (local.date() + timedelta(days=days)).isoformat(), "time_from": f"{start:%H:%M}"}
+        )
+    except ToolInputError as exc:
+        return OwnerReply(str(exc), [])
+    proposal = result["proposal"]
+    return OwnerReply(proposal["summary"] + "\nЧтобы выполнить действие, нажмите «Подтвердить».", [proposal])
+
+
+def _save_reply(ctx: ToolContext, text: str, reply: OwnerReply) -> OwnerReply:
+    reply.text = tidy(reply.text)
+    with ctx.factory() as s:
+        append_owner_messages(
+            s,
+            ctx.conversation_id,
+            ctx.tenant_id,
+            ctx.now(),
+            {"role": "user", "content": text},
+            {"role": "assistant", "content": reply.text},
+        )
+        s.commit()
+    return reply
 
 
 @overload
@@ -140,12 +190,15 @@ class OwnerAgent:
             conv = s.get(Conversation, ctx.conversation_id)
             if t is None or conv is None or conv.tenant_id != t.id or conv.channel != Channel.OWNER.value:
                 raise ValueError("Нет диалога владельца для этого бизнеса")
+            timezone = t.timezone
             history = (conv.messages or [])[-HISTORY:]
             messages = [
                 {"role": "system", "content": system_prompt(t, ctx.now())},
                 *history,
                 {"role": "user", "content": text},
             ]
+        if direct := await _close_from(ctx, text, timezone):
+            return _save_reply(ctx, text, direct)
         # Суммы из уже проверенных ответов и из слов владельца можно повторять.
         known = amounts_in(text) | amounts_in(" ".join(str(m.get("content") or "") for m in history))
         results: list[dict] = []
@@ -217,15 +270,4 @@ class OwnerAgent:
             )
         if clarification:
             reply = f"{reply}\n{clarification}" if proposals else clarification
-        reply = tidy(reply)
-        with ctx.factory() as s:
-            append_owner_messages(
-                s,
-                ctx.conversation_id,
-                ctx.tenant_id,
-                ctx.now(),
-                {"role": "user", "content": text},
-                {"role": "assistant", "content": reply},
-            )
-            s.commit()
-        return OwnerReply(reply, list(proposals.values()))
+        return _save_reply(ctx, text, OwnerReply(reply, list(proposals.values())))

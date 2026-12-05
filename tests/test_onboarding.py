@@ -1,15 +1,17 @@
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 
 from bron.config import Settings
-from bron.core.booking import available_slots
+from bron.core.booking import BookingError, Channel, available_slots, hold_slot
 from bron.core.models import PrepayKind, Tenant
+from bron.core.slots import to_utc
 from bron.llm.gateway import LLMResponse, ToolCall
 from bron.main import create_app
 from bron.onboarding import OnboardError, create_tenant, make_slug, normalize
+from tests.conftest import add_client
 
 RAW = {
     "business_name": "Ноутбук за час",
@@ -46,7 +48,7 @@ def test_normalize_checks_every_field() -> None:
         "Диагностика",
     ]  # без нуля, дублей, пустых
     keyboard = d.services[1]
-    assert keyboard.duration_min == 45 and keyboard.price_from
+    assert keyboard.duration_min == 50 and keyboard.price_from
     assert "длительность оценена, проверьте" in keyboard.notes
     flood = d.services[2]
     assert (flood.prepay_kind, flood.prepay_value) == ("fixed", 100_000)
@@ -75,6 +77,43 @@ def test_create_tenant_works_without_code_changes(s) -> None:
     slots = available_slots(s, t, t.services[0], date(2026, 12, 8), date(2026, 12, 8), now)
     assert slots, "второй бизнес сразу отдает окна"
     assert make_slug(s, "Ноутбук за час") == "noutbuk-za-chas-2"
+
+
+def test_edited_duration_and_staff_capacity(s) -> None:
+    draft = normalize(RAW)
+    draft.services[0].duration_min = 40
+    draft.masters = 2
+    tenant = create_tenant(s, draft, name="Два мастера")
+    service = tenant.services[0]
+    assert service.duration_min == 40
+    now = to_utc(datetime(2026, 12, 7, 9), tenant.timezone)
+    start = to_utc(datetime(2026, 12, 7, 10), tenant.timezone)
+
+    def book():
+        return hold_slot(
+            s,
+            tenant=tenant,
+            service=service,
+            client=add_client(s, tenant),
+            start=start,
+            channel=Channel.CHAT,
+            now=now,
+        )
+
+    first, second = book(), book()
+    assert first.staff_id != second.staff_id
+    assert first.end_at - first.start_at == timedelta(minutes=40)
+    with pytest.raises(BookingError):
+        book()
+
+
+def test_invalid_edited_duration_returns_error_without_creating_tenant(app) -> None:
+    with app.state.services.factory() as s:
+        draft = normalize(RAW)
+        draft.services[0].duration_min = 42
+        with pytest.raises(OnboardError, match="кратное 5"):
+            create_tenant(s, draft, name="Не создавать")
+        assert s.query(Tenant).count() == 0
 
 
 @dataclass

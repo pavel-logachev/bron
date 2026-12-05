@@ -78,6 +78,14 @@ def test_rejected_token_creates_nothing(app) -> None:
         assert s.query(Tenant).count() == 0
 
 
+def test_onboard_explains_shop_setup_and_demo_mode(app) -> None:
+    page = TestClient(app).get("/onboard").text
+    assert "Интеграция → Доступы к магазину" in page
+    assert "mcp-server/quick-start" in page
+    assert "Тестовый режим: оплаты идут в демо-магазин, в ваш магазин деньги не поступят" in page
+    assert '<a class="btn" id="open-owner"' in page
+
+
 def test_without_token_uses_demo_shop(app) -> None:
     c = TestClient(app)
     r = _create(c, "", "Демо")

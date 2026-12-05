@@ -13,7 +13,7 @@ from bron.agents.tools import MONTHS, ToolContext, fn, local_label, normalize_ph
 from bron.core.booking import Booking, BookingStatus
 from bron.core.journal import OwnerTask
 from bron.core.models import Client, Tenant
-from bron.core.payments import PaymentRecord, PaymentStatus, check_payment
+from bron.core.payments import PaymentPurpose, PaymentRecord, PaymentStatus, check_payment
 from bron.core.refunds import _pages, _utc_iso
 from bron.core.timeutil import from_db, to_db
 from bron.yookassa.client import YooKassaMCP
@@ -104,6 +104,21 @@ def booking_rows(s: Session, tenant: Tenant, bookings: list[Booking]) -> list[di
     ]
 
 
+def _current_status(booking: Booking, now_db: datetime) -> BookingStatus:
+    if booking.status is BookingStatus.HOLD and booking.hold_expires_at and booking.hold_expires_at <= now_db:
+        return BookingStatus.EXPIRED
+    return booking.status
+
+
+def _expects_payment(rec: PaymentRecord, now_db: datetime) -> bool:
+    status = _current_status(rec.booking, now_db)
+    if rec.superseded:
+        return False
+    if rec.purpose is PaymentPurpose.BALANCE:
+        return status in (BookingStatus.PAID, BookingStatus.DONE)
+    return status is BookingStatus.HOLD
+
+
 async def list_bookings(ctx: ToolContext, args: dict[str, Any]) -> dict:
     with ctx.factory() as s:
         t = s.get(Tenant, ctx.tenant_id)
@@ -111,22 +126,37 @@ async def list_bookings(ctx: ToolContext, args: dict[str, Any]) -> dict:
         bookings = list(
             s.scalars(booking_query(t.id).where(Booking.start_at >= start, Booking.start_at < end))
         )
-        rows = booking_rows(s, t, bookings)
+        now = to_db(ctx.now())
+        active: list[Booking] = []
+        completed: list[Booking] = []
         counts: dict[str, int] = {}
+        inactive: dict[str, int] = {}
         for b in bookings:
-            counts[BOOKING_STATUS_TEXT[b.status]] = counts.get(BOOKING_STATUS_TEXT[b.status], 0) + 1
-        paid = [b for b in bookings if b.status in (BookingStatus.PAID, BookingStatus.DONE)]
-        waiting = [b for b in bookings if b.status is BookingStatus.HOLD]
+            status = _current_status(b, now)
+            if status in (BookingStatus.HOLD, BookingStatus.PAID, BookingStatus.CANCEL_REQUESTED):
+                active.append(b)
+                group = counts
+            elif status is BookingStatus.DONE:
+                completed.append(b)
+                continue
+            else:
+                group = inactive
+            label = BOOKING_STATUS_TEXT[status]
+            group[label] = group.get(label, 0) + 1
+        waiting = [b for b in active if b.status is BookingStatus.HOLD]
         return {
             "period": period_label(first, last),
             "totals": {
-                "bookings": len(bookings),
+                "bookings": len(active),
                 "by_status": counts,
-                "paid_bookings": len(paid),
+                "completed": len(completed),
+                "inactive_by_status": inactive,
+                "paid_bookings": sum(b.status is BookingStatus.PAID for b in active),
                 "waiting_payment": len(waiting),
                 "waiting_prepay": rub(sum(b.prepay_kop for b in waiting)),
             },
-            "bookings": rows,
+            "bookings": booking_rows(s, t, active),
+            "completed_bookings": booking_rows(s, t, completed),
         }
 
 
@@ -146,17 +176,21 @@ async def list_payments(ctx: ToolContext, args: dict, gateway_for: Callable[[int
                 .order_by(PaymentRecord.created_at, PaymentRecord.id)
             )
         )
-        unverified: set[int] = set()
+        now = ctx.now()
+        now_db = to_db(now)
+        checked: set[int] = set()
         open_statuses = (PaymentStatus.PENDING, PaymentStatus.WAITING_FOR_CAPTURE)
-        to_check = [r for r in records if r.status in open_statuses and r.yk_payment_id][:20]
+        candidates = [r for r in records if r.status in open_statuses and r.yk_payment_id]
+        candidates.sort(key=lambda r: not _expects_payment(r, now_db))
+        to_check = candidates[:20]
         if to_check:
             gw = gateway_for(t.id)
             for rec in to_check:
                 try:
-                    await check_payment(s, gw, rec, ctx.now())
-                except Exception:  # Статус останется прежним, модель узнает, что он не проверен.
+                    await check_payment(s, gw, rec, now)
+                    checked.add(rec.id)
+                except Exception:  # Статус останется прежним; он не считается проверенным.
                     s.rollback()
-                    unverified.add(rec.id)
             for rec in records:
                 s.refresh(rec)
         rows = []
@@ -167,6 +201,8 @@ async def list_payments(ctx: ToolContext, args: dict, gateway_for: Callable[[int
                 totals["paid"] += 1
                 totals["paid_sum"] += rec.amount_kop
             elif rec.status in open_statuses:
+                if not _expects_payment(rec, now_db):
+                    continue
                 totals["unpaid"] += 1
                 totals["unpaid_sum"] += rec.amount_kop
             else:
@@ -182,8 +218,8 @@ async def list_payments(ctx: ToolContext, args: dict, gateway_for: Callable[[int
                     "purpose": rec.purpose.value,
                     "amount": rub(rec.amount_kop),
                     "status_text": PAYMENT_STATUS_TEXT[rec.status],
-                    "status_checked_now": rec.id in {r.id for r in to_check} - unverified,
-                    "status_unverified": rec.id in unverified,
+                    "status_checked_now": rec.id in checked,
+                    "status_unverified": rec.status in open_statuses and rec.id not in checked,
                     "created": local_label(from_db(rec.created_at), t.timezone),
                     "old_link": rec.superseded,
                 }
@@ -396,7 +432,7 @@ BOOKING_ID = {"type": "integer", "description": "Номер записи из р
 SCHEMAS = [
     fn(
         "list_bookings",
-        "Записи за период по дате визита: клиенты, статусы, оплаты и итоги по статусам",
+        "Действующие записи по дате визита; состоявшиеся отдельно, снятые и отмененные только в итогах",
         PERIOD,
         list(PERIOD),
     ),
