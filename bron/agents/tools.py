@@ -124,6 +124,7 @@ def service_info(svc: Service) -> dict[str, Any]:
         "duration_min": svc.duration_min,
         "price": ("от " if svc.price_from else "") + rub(svc.price_kop),
         "prepay": rub(pre),
+        "pay_on_site": ("от " if svc.price_from else "") + rub(max(0, svc.price_kop - pre)),
         "prepay_is_full_price": pre >= svc.price_kop,
     }
 
@@ -205,13 +206,40 @@ async def get_slots(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
                         "master": x.staff_name,
                     }
                 )
-        return {
+        result: dict[str, Any] = {
             "service": svc.name,
             "date_from": d_from.isoformat(),
             "date_to": d_to.isoformat(),
             "slots": out[:12],
             "more": max(0, len(out) - 12),
         }
+        if not out:
+            # Пустой ответ без причины модель склонна запрашивать снова. Даем часы работы.
+            result["working_hours"] = _working_hours(t, svc.id, d_from, d_to)
+            result["hint"] = (
+                "Свободных окон в этом интервале нет. Не повторяйте тот же запрос: "
+                "скажите клиенту и предложите другое время, день или join_waitlist."
+            )
+        return result
+
+
+def _working_hours(t: Tenant, service_id: int, d_from: date, d_to: date) -> list[str]:
+    out = []
+    day = d_from
+    while day <= d_to and len(out) < 7:
+        spans = sorted(
+            {
+                (h.start, h.end)
+                for st in t.staff
+                if st.active and st.does(service_id)
+                for h in st.hours
+                if h.weekday == day.weekday()
+            }
+        )
+        hours = ", ".join(f"{a:%H:%M}–{b:%H:%M}" for a, b in spans) or "выходной"
+        out.append(f"{WEEKDAYS_FULL[day.weekday()]} {day.day} {MONTHS[day.month - 1]}: {hours}")
+        day += timedelta(days=1)
+    return out
 
 
 async def set_contact(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:

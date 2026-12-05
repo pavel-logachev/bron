@@ -126,6 +126,17 @@ async def test_same_link_while_alive_no_second_payment(s, studio) -> None:
     assert len(gw.created) == 1
 
 
+async def test_consent_to_save_card_replaces_alive_link(s, studio) -> None:
+    gw = FakeGateway()
+    b = book(s, studio)
+    first = await get_or_create_link(s, gw, b, NOW)
+    saved = await get_or_create_link(s, gw, b, NOW + timedelta(minutes=1), save_card=True)
+    assert saved.url != first.url and not saved.reused
+    assert gw.created[-1]["save_payment_method"] == "optional"
+    again = await get_or_create_link(s, gw, b, NOW + timedelta(minutes=2), save_card=True)
+    assert again.url == saved.url and len(gw.created) == 2
+
+
 async def test_expired_link_superseded_and_old_payment_goes_to_owner(s, studio) -> None:
     gw = FakeGateway()
     b = book(s, studio)

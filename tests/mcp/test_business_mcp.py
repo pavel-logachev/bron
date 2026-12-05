@@ -118,6 +118,8 @@ def test_access_key_required(mcp: Mcp) -> None:
     assert wrong["isError"] and "access_key" in wrong["structuredContent"]["error"]
     stolen = mcp.tool("cancel_booking", booking_id=held["booking_id"], access_key="")
     assert stolen["isError"]
+    cyrillic = mcp.tool("get_booking_status", booking_id=held["booking_id"], access_key="ключ")
+    assert cyrillic["isError"] and "access_key" in cyrillic["structuredContent"]["error"]
     with mcp.app.state.services.factory() as s:
         assert s.get(Booking, held["booking_id"]).status is BookingStatus.HOLD
 
