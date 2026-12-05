@@ -1,0 +1,13 @@
+**
+!Dockerfile
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!bron/
+!bron/**
+!deploy/
+!deploy/entrypoint.sh
+**/__pycache__/
+**/*.pyc
+**/.env*

@@ -1,0 +1,31 @@
+services:
+  bron:
+    image: hack-bron:${BRON_REVISION:-local}
+    build:
+      context: ${BRON_BUILD_CONTEXT:-..}
+      args:
+        BRON_REVISION: ${BRON_REVISION:-local}
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+    mem_limit: 768m
+    cpus: 1.0
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    networks:
+      caddy:
+        aliases: [bron]
+
+networks:
+  caddy:
+    external: true
+    name: logachev-site_default
