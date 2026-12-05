@@ -108,18 +108,19 @@ def visible_history(
             for match in URL_RE.finditer(message["content"]):
                 url = match[1] or match[2]
                 candidates.update((url, url.rstrip(URL_PUNCTUATION)))
-    known_urls = (
-        set(
-            s.scalars(
-                select(PaymentRecord.confirmation_url).where(
-                    PaymentRecord.tenant_id == conv.tenant_id,
-                    PaymentRecord.confirmation_url.in_(candidates),
-                )
+    rows = (
+        s.execute(
+            select(PaymentRecord.confirmation_url, PaymentRecord.status).where(
+                PaymentRecord.tenant_id == conv.tenant_id,
+                PaymentRecord.confirmation_url.in_(candidates),
             )
-        )
+        ).all()
         if candidates
-        else set()
+        else []
     )
+    known_urls = {url for url, _ in rows}
+    # По оплаченной ссылке платить больше нечего: это не «старая» ссылка, а исполненная.
+    paid_urls = {url for url, status in rows if status is PaymentStatus.SUCCEEDED}
     history = []
     for message in messages:
         role, text = message["role"], message["content"]
@@ -135,13 +136,15 @@ def visible_history(
                 exact = url if url in known_urls else url.rstrip(URL_PUNCTUATION)
                 if exact not in known_urls:
                     return match[0]
-                if same_slot and exact == payment_url:
+                live = same_slot and exact == payment_url
+                if live or exact in paid_urls:
                     # Отдельную строку со ссылкой убираем, внутри фразы оставляем подсказку.
                     before = text[: match.start()].rsplit("\n", 1)[-1]
                     after = text[match.end() :].split("\n", 1)[0]
                     if not before.strip() and not after.strip():
                         return ""
-                    return "кнопка оплаты в карточке" + (url[len(exact) :] if not match[1] else "")
+                    hint = "кнопка оплаты в карточке" if live else "ссылка на оплату (оплачено)"
+                    return hint + (url[len(exact) :] if not match[1] else "")
                 return STALE_PAYMENT_LINK + (url[len(exact) :] if not match[1] else "")
 
             text = URL_RE.sub(replace_link, text).strip()
