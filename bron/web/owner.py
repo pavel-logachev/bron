@@ -58,6 +58,8 @@ STEP_RU = {
     "reschedule_booking": "перенес запись",
     "join_waitlist": "поставил в очередь",
     "handoff_to_owner": "передал вопрос вам",
+    "pay_with_saved_card": "списал предоплату с сохраненной карты",
+    "get_balance_link": "выдал ссылку на остаток",
 }
 
 

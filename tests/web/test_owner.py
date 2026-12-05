@@ -108,3 +108,15 @@ def test_dismiss_and_foreign_task(owner) -> None:
     assert c.post(f"/api/owner/yulia/tasks/{task_id}/dismiss", headers=h).json() == {"status": "dismissed"}
     assert c.get("/api/owner/yulia/state", headers=h).json()["tasks"] == []
     assert c.post("/api/owner/yulia/tasks/999/refund", json={}, headers=h).status_code == 404
+
+
+def test_every_agent_and_mcp_tool_has_journal_label() -> None:
+    # Журнал владельца не должен показывать технические имена инструментов.
+    from bron.agents.payment_tools import payment_tools
+    from bron.agents.tools import BASE_SCHEMAS
+    from bron.mcp.server import TOOLS
+    from bron.web.owner import STEP_RU
+
+    _, payment_schemas = payment_tools(lambda _: None)
+    names = {s["function"]["name"] for s in [*BASE_SCHEMAS, *payment_schemas]} | {t["name"] for t in TOOLS}
+    assert names - STEP_RU.keys() == set()
