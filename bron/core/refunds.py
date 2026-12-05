@@ -58,7 +58,8 @@ def _utc_iso(value: datetime) -> str:
     return from_db(value).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _remaining(s: Session, payment: PaymentRecord, *, succeeded_only: bool = False) -> int:
+def refund_remaining(s: Session, payment: PaymentRecord, *, succeeded_only: bool = False) -> int:
+    """Остаток платежа с учетом возвратов, в том числе еще не завершенных."""
     status = (
         RefundRecord.status == RefundStatus.SUCCEEDED
         if succeeded_only
@@ -117,7 +118,7 @@ def request_cancel(s: Session, booking: Booking, now: datetime) -> Booking:
     if booking.status is BookingStatus.CANCEL_REQUESTED:
         payments = _booking_payments(s, booking)
         for payment in payments or [None]:
-            amount = _remaining(s, payment, succeeded_only=True) if payment else booking.prepay_kop
+            amount = refund_remaining(s, payment, succeeded_only=True) if payment else booking.prepay_kop
             if amount > 0:
                 s.add(
                     OwnerTask(
@@ -200,7 +201,7 @@ def _reserve(
         )
         if unknown is not None:
             raise RefundError("unknown", "Исход предыдущего возврата неизвестен, дождитесь сверки с ЮKassa")
-        remaining = _remaining(s, payment)
+        remaining = refund_remaining(s, payment)
         amount = remaining if amount_kop is None else amount_kop
         if type(amount) is not int or not 0 < amount <= remaining:
             raise RefundError(
@@ -228,7 +229,7 @@ def _complete(s: Session, record: RefundRecord, now: datetime) -> None:
     payment = record.payment
     booking = payment.booking
     s.refresh(booking)
-    if _remaining(s, payment, succeeded_only=True) == 0:
+    if refund_remaining(s, payment, succeeded_only=True) == 0:
         tasks = s.scalars(
             select(OwnerTask).where(
                 OwnerTask.tenant_id == record.tenant_id,
@@ -244,7 +245,7 @@ def _complete(s: Session, record: RefundRecord, now: datetime) -> None:
         if booking.status in (BookingStatus.CANCEL_REQUESTED, BookingStatus.PAID):
             booking_payments = _booking_payments(s, booking)
             if any(p.id == payment.id for p in booking_payments) and all(
-                _remaining(s, p, succeeded_only=True) == 0 for p in booking_payments
+                refund_remaining(s, p, succeeded_only=True) == 0 for p in booking_payments
             ):
                 _set(booking, BookingStatus.REFUNDED, now)
     notify_client(
