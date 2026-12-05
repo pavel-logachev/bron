@@ -225,6 +225,32 @@ async def test_payment_link_tool_and_paid_check(factory, setup) -> None:
         assert s.scalars(select(Booking)).one().status is BookingStatus.PAID
 
 
+async def test_first_link_offers_card_saving_once_and_yes_saves_card(factory, setup) -> None:
+    from bron.agents.client import SAVE_CARD_OFFER
+    from bron.agents.payment_tools import payment_tools
+    from tests.core.test_payments import FakeGateway
+
+    ctx, two_d = setup
+    gw = FakeGateway()
+    tools, schemas = payment_tools(lambda _tid: gw)
+    llm = ScriptedLLM(
+        [
+            [("set_contact", {"name": "Аня", "phone": "89100001122"})],
+            [("hold_slot", {"service_id": two_d, "start": "2026-12-06T14:00"})],
+            [("get_payment_link", {})],
+            "Записала вас!",
+        ]
+    )
+    agent = ClientAgent(llm, None, tools, schemas)
+    r = await agent.reply(ctx, "2D в воскресенье в 14, Аня 89100001122")
+    assert r.text.startswith("Держу для вас время до") and "Записала" not in r.text
+    assert r.text.endswith(SAVE_CARD_OFFER) and gw.created[0]["save_payment_method"] is None
+    llm.script = [[("get_payment_link", {"save_card": True})], "Ссылка"]
+    r = await agent.reply(ctx, "да")
+    assert gw.created[-1]["save_payment_method"] == "optional"
+    assert SAVE_CARD_OFFER not in r.text
+
+
 @pytest.mark.parametrize(
     ("answer", "confirm", "quote", "allow"),
     [
