@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from bron.config import Settings
 from bron.core.models import Tenant
 from bron.core.timeutil import utcnow
+from bron.core.vault import seal, unseal
 from bron.db import init_db, make_engine, make_session_factory
 from bron.llm.gateway import LLM
 from bron.mcp.server import BusinessMcp
@@ -43,8 +44,18 @@ class Services:
         return BusinessMcp(self.factory, self.gateway, utcnow)
 
     def tenant_token(self, tenant: Tenant) -> str:
-        # Токен бизнеса из базы (шифрование – задача #19), иначе токен первого бизнеса из настроек.
-        return tenant.yookassa_token_enc or self.settings.yookassa_mcp_token.get_secret_value()
+        # Свой магазин бизнеса (токен зашифрован в базе), иначе магазин из настроек.
+        if tenant.yookassa_token_enc:
+            return unseal(self.settings.secret_key.get_secret_value(), tenant.yookassa_token_enc)
+        return self.settings.yookassa_mcp_token.get_secret_value()
+
+    def seal_token(self, token: str) -> str:
+        return seal(self.settings.secret_key.get_secret_value(), token)
+
+    async def check_shop_token(self, token: str) -> None:
+        """Проверяет токен MCP магазина живым запросом к ЮKassa. Ошибки – YooKassaError."""
+        async with YooKassaMCP(self.settings.yookassa_mcp_url, token) as yk:
+            await yk.list_payments(limit=1)
 
     def gateway(self, tenant_id: int) -> YooKassaMCP:
         if tenant_id not in self._gateways:

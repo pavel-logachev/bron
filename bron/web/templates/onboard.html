@@ -51,6 +51,12 @@
         </div>
       </div>
 
+      <div class="shop">
+        <label class="field-label" for="yk-token">Токен MCP вашего магазина ЮKassa</label>
+        <input id="yk-token" class="input" type="password" maxlength="500" autocomplete="off" spellcheck="false" aria-describedby="yk-token-help">
+        <p class="muted small" id="yk-token-help">ЮKassa выдает его при подключении MCP-сервера к магазину. Проверим токен запросом в ЮKassa и сохраним в зашифрованном виде. Без токена бизнес подключится к демо-магазину стенда.</p>
+      </div>
+
       <div class="schedule">
         <span class="field-label">Рабочие дни и часы</span>
         <div class="days" id="days"></div>
@@ -82,7 +88,7 @@
         <dt>Кабинет владельца</dt>
         <dd><code id="l-owner"></code> <button class="copy" type="button" data-copy="l-owner">Копировать</button></dd>
       </dl>
-      <p class="muted small">Оплаты идут в магазин ЮKassa бизнеса. На стенде хакатона все бизнесы используют выданный тестовый магазин.</p>
+      <p class="muted small" id="shop-note"></p>
       <div class="actions">
         <a class="btn" id="open-page" target="_blank" rel="noopener">Открыть страницу записи</a>
       </div>
