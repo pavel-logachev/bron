@@ -143,3 +143,17 @@ async def test_bad_json_arguments_do_not_crash() -> None:
 
 def test_repr_has_no_secret() -> None:
     assert "secret" not in repr(make(ok_tool_call))
+
+
+async def test_reasoning_effort_sent_only_when_set() -> None:
+    bodies = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Да"}}], "usage": {}})
+
+    await make(handler).chat([{"role": "user", "content": "x"}])
+    llm = make(handler)
+    llm.reasoning_effort = "low"
+    await llm.chat([{"role": "user", "content": "x"}])
+    assert "reasoning_effort" not in bodies[0] and bodies[1]["reasoning_effort"] == "low"

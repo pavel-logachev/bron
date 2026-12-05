@@ -11,6 +11,7 @@ import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import datetime
 from importlib import import_module
 from math import ceil
@@ -48,6 +49,13 @@ QUIET_FIELDS = (
     "passed",
     "failed_checks",
     "invariants",
+    # Счетчики без содержания обращений: нужны для разбора таймаутов и стоимости.
+    "error",
+    "latency_ms",
+    "turn_ms",
+    "prompt_tokens",
+    "completion_tokens",
+    "cost_rub",
     "reason",
     "error",
 )
@@ -124,6 +132,14 @@ async def _mcp(
     return json.dumps(data, ensure_ascii=False)
 
 
+class FixtureError(Exception):
+    """Окружение кейса не построено: это сбой подготовки, а не ответ агента."""
+
+
+# Модель для подготовки окружения; без нее используется модель агента.
+FIXTURE_LLM: ContextVar[LLM | None] = ContextVar("FIXTURE_LLM", default=None)
+
+
 async def _run_case(case: Case, now: datetime, llm: LLM | None, cache: FixtureCache) -> dict[str, Any]:
     row: dict[str, Any] = {
         "id": case.id,
@@ -159,6 +175,8 @@ async def _run_case(case: Case, now: datetime, llm: LLM | None, cache: FixtureCa
                 engine.dispose()
     except FixtureModelMissing:
         row.update(status="error", error="llm_missing_settings")
+    except FixtureError as error:
+        row.update(status="error", error=str(error))
     except LLMError as error:
         row.update(status="error", error=_error_code(str(error)))
     except OnboardError as error:
@@ -179,12 +197,26 @@ async def _on_database(
     gateway = FakeGateway()
     channel = ROLE_CHANNEL[case.role]
     with factory() as db:
-        tenant = await build_tenant(db, case, llm, cache)
-        db.commit()
-        conv = open_conversation(factory, tenant.id, channel, "eval", now) if case.channel == "chat" else None
-        booking = None
-        if case.state.strip():
-            fixture = await parse_state(case.state, tenant, now, llm, cache)
+        # Подготовка окружения – отдельная модель с длинным таймаутом: разбор прайса и состояния
+        # длиннее реплики агента, и его сбой не должен считаться ответом агента.
+        prep = FIXTURE_LLM.get() or llm
+        try:
+            tenant = await build_tenant(db, case, prep, cache)
+            db.commit()
+            conv = (
+                open_conversation(factory, tenant.id, channel, "eval", now)
+                if case.channel == "chat"
+                else None
+            )
+            booking = None
+            fixture = await parse_state(case.state, tenant, now, prep, cache) if case.state.strip() else None
+        except LLMError as error:
+            raise FixtureError("fixture_" + _error_code(str(error))) from error
+        except OnboardError as error:
+            if isinstance(error.__cause__, LLMError):
+                raise FixtureError("fixture_" + _error_code(str(error.__cause__))) from error
+            raise
+        if fixture is not None:
             conversation = db.get(Conversation, conv) if conv is not None and case.role != "owner" else None
             booking = await apply_state(db, tenant, gateway, fixture, now, channel, conversation)
 
@@ -223,9 +255,9 @@ async def _on_database(
 
 
 async def run_cases(
-    cases: list[Case], now: datetime, llm: LLM | None, *, cache: Path | None = None
+    cases: list[Case], now: datetime, llm: LLM | None, *, cache: Path | None = None, jobs_limit: int = 4
 ) -> list[dict[str, Any]]:
-    jobs = asyncio.Semaphore(4)
+    jobs = asyncio.Semaphore(jobs_limit)
     fixtures = FixtureCache(cache)
 
     async def run(case: Case) -> dict[str, Any]:
@@ -296,12 +328,18 @@ def make_result(rows: list[dict[str, Any]], model: str, now: datetime, quiet: bo
 
 
 async def _run(
-    cases: list[Case], now: datetime, model: str, auth: str, folder: str, cache: Path
+    cases: list[Case], now: datetime, model: str, auth: str, folder: str, cache: Path, jobs: int = 4
 ) -> list[dict[str, Any]]:
     async with httpx.AsyncClient() as http:
         # Резерв выключен, иначе сравнение измеряло бы смесь моделей.
         llm = LLM(auth=auth, folder_id=folder, model=model, http=http) if auth and folder else None
-        return await run_cases(cases, now, llm, cache=cache)
+        if llm is not None:
+            FIXTURE_LLM.set(
+                LLM(
+                    auth=auth, folder_id=folder, model=model, http=http, timeout=180.0, reasoning_effort="low"
+                )
+            )
+        return await run_cases(cases, now, llm, cache=cache, jobs_limit=jobs)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -312,6 +350,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path)
     parser.add_argument("--cache", type=Path, default=DEFAULT_CACHE)
     parser.add_argument("--quiet", action="store_true")
+    parser.add_argument("--jobs", type=int, default=4, help="сколько кейсов одновременно")
     parser.add_argument(
         "--now", help="ISO 8601, без смещения – МСК; по умолчанию ближайший вторник 10:00 МСК"
     )
@@ -331,7 +370,7 @@ def main(argv: list[str] | None = None) -> int:
         settings = get_settings()
         model = args.model or settings.llm_model
         rows = asyncio.run(
-            _run(cases, now, model, settings.yandex_auth(), settings.yandex_folder_id, args.cache)
+            _run(cases, now, model, settings.yandex_auth(), settings.yandex_folder_id, args.cache, args.jobs)
         )
         result = make_result(rows, model, now, args.quiet)
         if args.out:
