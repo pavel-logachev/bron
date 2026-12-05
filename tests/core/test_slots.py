@@ -6,7 +6,7 @@ from bron.core.slots import DayHours, Interval, SlotRules, free_slots, to_utc
 
 TZ = "Europe/Moscow"
 RULES = SlotRules(timezone=TZ, buffer_minutes=15, min_lead_minutes=60, horizon_days=30, step_minutes=30)
-# Суббота 06.12.2026, мастер работает 10:00–20:00 по Москве.
+# Воскресенье 06.12.2026, мастер работает 10:00–20:00 по Москве.
 SAT = date(2026, 12, 6)
 HOURS = [DayHours(weekday=SAT.weekday(), start=time(10), end=time(20))]
 NOW = to_utc(datetime(2026, 12, 5, 12, 0), TZ)

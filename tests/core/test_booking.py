@@ -21,7 +21,7 @@ from bron.core.timeutil import to_db
 from tests.conftest import add_client
 
 TZ = "Europe/Moscow"
-NOW = to_utc(datetime(2026, 12, 5, 12, 0), TZ)  # пятница
+NOW = to_utc(datetime(2026, 12, 5, 12, 0), TZ)  # суббота
 
 
 def at(h: int, m: int = 0, day: int = 6) -> datetime:

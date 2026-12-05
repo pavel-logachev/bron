@@ -23,7 +23,7 @@ def s(factory) -> Iterator[Session]:
 
 
 def make_studio(s: Session) -> Tenant:
-    """Студия с одним мастером, суббота и воскресенье 10:00–20:00."""
+    """Студия с одним мастером, работает в субботу и воскресенье 10:00–20:00."""
     t = Tenant(slug="yulia", name="Реснички от Юли", hold_minutes=15, buffer_minutes=15, min_lead_minutes=60)
     t.services += [
         Service(
