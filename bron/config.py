@@ -1,0 +1,34 @@
+"""Настройки приложения из переменных окружения и `.env`."""
+
+from functools import lru_cache
+
+from pydantic import SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_prefix="BRON_", extra="ignore")
+
+    env: str = "dev"
+    database_path: str = "data/bron.db"
+    public_url: str = "http://localhost:8000"
+
+    # Ключ шифрования токенов ЮKassa в базе (Fernet).
+    secret_key: SecretStr = SecretStr("")
+
+    # MCP ЮKassa: адрес версии для хакатона и токен первого бизнеса.
+    yookassa_mcp_url: str = "https://mcp.yookassa.ru/hackathon"
+    yookassa_mcp_token: SecretStr = SecretStr("")
+
+    # Yandex AI Studio, OpenAI-совместимый API.
+    yandex_api_key: SecretStr = SecretStr("")
+    yandex_folder_id: str = ""
+    llm_model: str = "deepseek-v4.1-flash/latest"
+    llm_fallback_model: str = "glm-5.4/latest"
+
+    telegram_bot_token: SecretStr = SecretStr("")
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
